@@ -1,0 +1,708 @@
+package com.easytier.car
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.net.Uri
+import android.net.VpnService
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.HashSet
+
+/** 车机主控中心：左侧预留 80dp 系统工具栏安全区，主页直接看状态并操作。 */
+class MainActivity : Activity() {
+    companion object {
+        private const val TAG = "MainActivity"
+        private const val REQ_VPN = 1001
+        private const val CONTROL_URL = "http://127.0.0.1:${EtService.PORT}/"
+        private const val LEFT_SAFE_DP = 80
+    }
+
+    private data class NetChoice(val iface: String, val cidr: String, val label: String)
+
+    private lateinit var cfg: ConfigStore
+    private lateinit var statusText: TextView
+    private lateinit var netSpinner: Spinner
+    private lateinit var autoBox: CheckBox
+    private lateinit var bootBox: CheckBox
+    private lateinit var dhcpBox: CheckBox
+    private lateinit var quickName: EditText
+    private lateinit var quickSecret: EditText
+    private lateinit var quickCardHint: TextView
+    private val handler = Handler(Looper.getMainLooper())
+    private val choices = mutableListOf<NetChoice>()
+    private var spinnerReady = false
+
+    private val refreshLoop = object : Runnable {
+        override fun run() {
+            refresh()
+            handler.postDelayed(this, 2000)
+        }
+    }
+
+    private var activeLogText: TextView? = null
+    private val logRefreshLoop = object : Runnable {
+        override fun run() {
+            val tv = activeLogText
+            if (tv != null) {
+                tv.text = CrashLog.read()
+                handler.postDelayed(this, 3000)
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        CrashLog.install(this)
+        cfg = ConfigStore(this)
+        // 老版本升级：把历史 TOML 里的真实组网名/密码迁移到独立字段
+        try {
+            cfg.migrateIdentityFromToml()
+        } catch (t: Throwable) {
+            CrashLog.w("迁移配置身份失败: ${t.message}")
+        }
+        syncBootReceiver(cfg.bootAutoStart)
+        CrashLog.i("MainActivity onCreate, leftSafe=${LEFT_SAFE_DP}dp")
+
+        if (intent?.getBooleanExtra("open_console", false) == true) {
+            EtService.start(this)
+            openConsole()
+            finish()
+            return
+        }
+
+        buildUi()
+        EtService.start(this)
+        loadNetworks()
+        refresh()
+        handler.postDelayed(refreshLoop, 2000)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(refreshLoop)
+        super.onDestroy()
+    }
+
+    // ---------- 界面 ----------
+
+    private fun buildUi() {
+        val bg = Color.parseColor("#F4F7FA")
+        val cfgNow = resources.configuration
+        // 车机：1920x720 / density 160 / 横屏，左边 80dp 留给系统工具栏。
+        val carLandscape = cfgNow.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+            cfgNow.screenWidthDp >= 900
+
+        val shell = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(bg)
+        }
+        // 左侧 80dp 只在车机横屏留（避开系统工具栏）；手机/平板上不浪费这块宽度
+        if (carLandscape) {
+            shell.addView(View(this).apply {
+                setBackgroundColor(bg)
+                layoutParams = LinearLayout.LayoutParams(dp(LEFT_SAFE_DP), ViewGroup.LayoutParams.MATCH_PARENT)
+            })
+        }
+
+        val title = TextView(this).apply {
+            text = "EasyTier 车机版"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22f)
+            setTextColor(Color.parseColor("#16233A"))
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        statusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Color.parseColor("#26364C"))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        val statusCard = card("运行状态").apply { addView(statusText, matchWrap()) }
+
+        netSpinner = Spinner(this)
+        autoBox = CheckBox(this).apply {
+            text = "启动后自动连接"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Color.parseColor("#26364C"))
+            setOnCheckedChangeListener { _, checked -> cfg.autoConnect = checked }
+        }
+        bootBox = CheckBox(this).apply {
+            text = "开机自启动"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Color.parseColor("#26364C"))
+            setOnCheckedChangeListener { _, checked ->
+                cfg.bootAutoStart = checked
+                syncBootReceiver(checked)
+            }
+        }
+        dhcpBox = CheckBox(this).apply {
+            text = "DHCP 自动分配 IP"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            setTextColor(Color.parseColor("#26364C"))
+            setOnCheckedChangeListener { _, checked ->
+                cfg.dhcpEnabled = checked
+                if (cfg.isConfigured) EtService.restart(this@MainActivity)
+            }
+        }
+        val netCard = card("子网代理网卡").apply {
+            addView(TextView(this@MainActivity).apply {
+                text = "选择车机真实网卡；下次启动默认用该网段做子网代理。"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                setTextColor(Color.parseColor("#718096"))
+            }, matchWrap())
+            addView(netSpinner, matchWrap().apply { topMargin = dp(8) })
+            addView(autoBox, matchWrap().apply { topMargin = dp(6) })
+            addView(bootBox, matchWrap().apply { topMargin = dp(2) })
+            addView(dhcpBox, matchWrap().apply { topMargin = dp(2) })
+        }
+
+        val quickCard = buildQuickCard()
+
+        val opCard = card("操作").apply {
+            addView(row(
+                btn("连接") { connect() },
+                btn("断开") { EtService.disconnect(this@MainActivity); toast("已断开组网") }
+            ), matchWrap())
+            addView(row(
+                btn("重启连接") { EtService.restart(this@MainActivity); toast("正在重启连接") },
+                btn("刷新") { refresh(); toast("已刷新") }
+            ), matchWrap().apply { topMargin = dp(8) })
+            addView(row(
+                btn("网页控制") { openConsole() },
+                btn("编辑配置") { showConfigEditor() }
+            ), matchWrap().apply { topMargin = dp(8) })
+            addView(row(
+                btn("查看日志") { showLogs() },
+                btn("停止服务") { EtService.stop(this@MainActivity); toast("服务已停止"); refresh() }
+            ), matchWrap().apply { topMargin = dp(8) })
+        }
+
+        if (carLandscape) {
+            // 车机专用：一屏两栏，左边状态与快速开始、右边网卡与操作，不需要上下滚。
+            val left = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(18), dp(10), dp(18))
+            }
+            left.addView(title, matchWrap())
+            left.addView(statusCard, matchWrap())
+            left.addView(quickCard, matchWrap().apply { topMargin = dp(10) })
+
+            val right = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(18), dp(18), dp(18))
+            }
+            right.addView(netCard, matchWrap().apply { bottomMargin = dp(10) })
+            right.addView(opCard, matchWrap())
+
+            val columns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            columns.addView(left, LinearLayout.LayoutParams(dp(360), ViewGroup.LayoutParams.MATCH_PARENT))
+            columns.addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            shell.addView(columns, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            val scroll = ScrollView(this).apply {
+                setBackgroundColor(bg)
+                isFillViewport = true
+            }
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                // 手机 / 平板竖屏：统一手机模式，边距一致
+                setPadding(dp(20), dp(24), dp(20), dp(48))
+            }
+            box.addView(title, matchWrap())
+            box.addView(statusCard, matchWrap().apply { bottomMargin = dp(14) })
+            box.addView(quickCard, matchWrap().apply { bottomMargin = dp(14) })
+            box.addView(netCard, matchWrap().apply { bottomMargin = dp(14) })
+            box.addView(opCard, matchWrap())
+            scroll.addView(box, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            shell.addView(scroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        }
+        setContentView(shell)
+        // 主界面同样避开系统状态栏 / 导航栏（车机通常没有，平板手机有）
+        shell.setOnApplyWindowInsetsListener { v, insets ->
+            val top = insets.systemWindowInsetTop
+            val bottom = insets.systemWindowInsetBottom
+            v.setPadding(v.paddingLeft, top, v.paddingRight, bottom)
+            insets
+        }
+        shell.requestApplyInsets()
+    }
+
+    /**
+     * 快速开始：只填组网名 + 组网密码即可连通，节点用内置默认列表。
+     * 这两个值是权威来源，套用默认模板/粘贴 TOML 都不会覆盖它们。
+     */
+    private fun buildQuickCard(): LinearLayout {
+        val hint = TextView(this).apply {
+            text = "跟着填两项就能用，节点已内置 ${ConfigStore.DEFAULT_PEERS.size} 个公共服务器。"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTextColor(Color.parseColor("#718096"))
+        }
+        quickCardHint = hint
+        quickName = quickInput("组网名称", false)
+        quickSecret = quickInput("组网密码", true)
+        return card("快速开始 · 两步连通").apply {
+            addView(hint, matchWrap())
+            addView(quickName, matchWrap().apply { topMargin = dp(8) })
+            addView(quickSecret, matchWrap().apply { topMargin = dp(8) })
+            addView(row(
+                btn("保存并连接") { saveQuickAndConnect() },
+                btn("高级配置") { showConfigEditor() }
+            ), matchWrap().apply { topMargin = dp(10) })
+        }
+    }
+
+    private fun quickInput(hintText: String, password: Boolean): EditText = EditText(this).apply {
+        hint = hintText
+        minHeight = dp(44)
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+        setSingleLine(true)
+        inputType = InputType.TYPE_CLASS_TEXT or
+            if (password) InputType.TYPE_TEXT_VARIATION_PASSWORD else InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+    }
+
+    private fun saveQuickAndConnect() {
+        val name = quickName.text.toString().trim()
+        val secret = quickSecret.text.toString().trim()
+        if (name.isEmpty() || secret.isEmpty()) {
+            toast("请填写组网名称和组网密码")
+            return
+        }
+        cfg.applyQuick(name, secret)
+        quickSecret.setText(cfg.networkSecret)
+        toast("已保存组网「$name」，开始连接")
+        connect()
+        refresh()
+    }
+
+    private fun card(title: String): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(16), dp(14), dp(16), dp(16))
+        }
+        card.addView(TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            setTextColor(Color.parseColor("#718096"))
+            setPadding(0, 0, 0, dp(10))
+        }, matchWrap())
+        return card
+    }
+
+    private fun btn(label: String, click: () -> Unit): Button = Button(this).apply {
+        text = label
+        minHeight = dp(46)
+        setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+        setTextColor(Color.parseColor("#173E32"))
+        setBackgroundColor(Color.parseColor("#E4F3EC"))
+        setOnClickListener { click() }
+    }
+
+    private fun row(vararg views: View): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        views.forEachIndexed { i, v ->
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            if (i > 0) lp.leftMargin = dp(8)
+            addView(v, lp)
+        }
+    }
+
+    private fun matchWrap(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+
+    private fun dp(v: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    // ---------- 网卡选择 ----------
+
+    private fun loadNetworks() {
+        choices.clear()
+        choices.add(NetChoice("", "", "不指定（自动）"))
+        val seen = HashSet<String>()
+        try {
+            val enums = NetworkInterface.getNetworkInterfaces() ?: return
+            while (enums.hasMoreElements()) {
+                val ni = enums.nextElement()
+                if (!ni.isUp || ni.isLoopback || ni.isVirtual) continue
+                val iface = ni.name ?: continue
+                for (ia in ni.interfaceAddresses) {
+                    val a = ia.address
+                    if (a !is Inet4Address || a.isLoopbackAddress || a.isLinkLocalAddress) continue
+                    val ip = a.hostAddress ?: continue
+                    if (ip.startsWith("10.126.") || ip.startsWith("172.31.")) continue
+                    val prefix = ia.networkPrefixLength.toInt()
+                    val cidr = cidrOf(ip, prefix)
+                    val key = "$iface|$cidr"
+                    if (!seen.add(key)) continue
+                    choices.add(NetChoice(iface, cidr, "$iface · $ip/$prefix  →  $cidr"))
+                }
+            }
+        } catch (t: Throwable) {
+            CrashLog.w("枚举网卡失败: ${t.message}")
+        }
+
+        spinnerReady = false
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, choices.map { it.label })
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        netSpinner.adapter = adapter
+        val saved = choices.indexOfFirst {
+            it.cidr == cfg.selectedIfaceCidr && (cfg.selectedIface.isBlank() || it.iface == cfg.selectedIface)
+        }
+        netSpinner.setSelection(if (saved >= 0) saved else 0, false)
+        netSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>) {}
+            override fun onItemSelected(parent: AdapterView<*>, view: View?, position: Int, id: Long) {
+                if (!spinnerReady) return
+                val picked = choices[position]
+                cfg.selectNetwork(picked.iface, picked.cidr)
+                if (picked.cidr.isBlank()) {
+                    toast("已恢复自动，不指定子网代理")
+                } else {
+                    toast("已选择 ${picked.iface} · ${picked.cidr}，下次启动生效")
+                }
+                if (cfg.isConfigured) EtService.connect(this@MainActivity) else showConfigEditor()
+            }
+        }
+        spinnerReady = true
+    }
+
+    private fun cidrOf(ip: String, prefix: Int): String {
+        val seg = ip.split(".").map { it.toIntOrNull() ?: 0 }
+        if (seg.size != 4) return "$ip/$prefix"
+        val addr = (seg[0] shl 24) or (seg[1] shl 16) or (seg[2] shl 8) or seg[3]
+        val mask = if (prefix <= 0) 0 else (0xFFFFFFFF.toInt() shl (32 - prefix))
+        val net = addr and mask
+        return "${(net shr 24) and 0xFF}.${(net shr 16) and 0xFF}.${(net shr 8) and 0xFF}.${net and 0xFF}/$prefix"
+    }
+
+    // ---------- 状态 ----------
+
+    private fun refresh() {
+        val st = EtService.liveStatus()
+        val running = st.optBoolean("running", false)
+        val vpn = st.optBoolean("vpn", false)
+        val configured = cfg.isConfigured
+        val ip = st.optString("ipv4", "")
+        val peers = st.optInt("peers", 0)
+        val net = st.optString("network_name", "").ifBlank { cfg.networkName }
+        val err = st.optString("error", "")
+        val http = if (st.optBoolean("http_ready", false)) {
+            CONTROL_URL
+        } else {
+            st.optString("http_error", "").ifBlank { "未启动" }
+        }
+        statusText.text = buildString {
+            append("状态：").append(if (!configured) "未配置" else if (running) "已连接" else "未连接").append("\n")
+            append("配置模式：").append(if (cfg.manualMode) "手动（以配置文件为准）" else "简单（组网名 + 密码）").append("\n")
+            append("组网：").append(net.ifBlank { "—" }).append("\n")
+            append("虚拟 IP：").append(ip.ifBlank { "—" }).append("\n")
+            append("在线节点：").append(peers)
+                .append("　·　TUN：").append(if (vpn) "已建立" else "未建立").append("\n")
+            append("累计：↓ ").append(fmtBytes(st.optLong("rx", 0)))
+                .append("  ↑ ").append(fmtBytes(st.optLong("tx", 0))).append("\n")
+            append("速度：↓ ").append(fmtSpeed(st.optLong("rx_speed", 0)))
+                .append("  ↑ ").append(fmtSpeed(st.optLong("tx_speed", 0))).append("\n")
+            append("控制页：").append(http).append("\n")
+            if (err.isNotBlank()) append("提示：").append(err)
+        }
+        // 手动模式下首页两项只读展示，避免改了不生效造成困惑
+        val manual = cfg.manualMode
+        quickName.isEnabled = !manual
+        quickSecret.isEnabled = !manual
+        quickCardHint.text = if (manual) {
+            "当前为手动模式，组网名/密码以配置文件为准。清空「编辑配置」即可回到这里改。"
+        } else {
+            "跟着填两项就能用，节点已内置 ${ConfigStore.DEFAULT_PEERS.size} 个公共服务器。"
+        }
+        autoBox.isChecked = cfg.autoConnect
+        bootBox.isChecked = cfg.bootAutoStart
+        dhcpBox.isChecked = cfg.dhcpEnabled
+        // 快速开始回填：只在用户没有正在编辑时同步，避免打字被打断
+        if (quickName.text.isNullOrBlank() && cfg.networkName.isNotBlank()) {
+            quickName.setText(cfg.networkName)
+        }
+        if (quickSecret.text.isNullOrBlank() && cfg.networkSecret.isNotBlank()) {
+            quickSecret.setText(cfg.networkSecret)
+        }
+    }
+
+    private fun fmtBytes(v: Long): String = when {
+        v < 1024 -> "$v B"
+        v < 1024 * 1024 -> String.format("%.1f K", v / 1024.0)
+        v < 1024L * 1024 * 1024 -> String.format("%.1f M", v / (1024.0 * 1024))
+        else -> String.format("%.2f G", v / (1024.0 * 1024 * 1024))
+    }
+
+    private fun fmtSpeed(v: Long): String = fmtBytes(v) + "/s"
+
+    // ---------- 操作 ----------
+
+    private fun connect() {
+        EtService.start(this)
+        if (!cfg.isConfigured) {
+            toast("请先填写标准配置")
+            showConfigEditor()
+            return
+        }
+        val intent = try {
+            VpnService.prepare(this)
+        } catch (t: Throwable) {
+            CrashLog.w("VpnService.prepare 异常: ${t.message}")
+            null
+        }
+        if (intent != null) {
+            try {
+                startActivityForResult(intent, REQ_VPN)
+                return
+            } catch (t: Throwable) {
+                // Adayo/Salvator 车机裁掉了 vpndialogs，prepare 返回空 Intent，跳过即可。
+                CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），跳过对话框")
+            }
+        }
+        EtService.connect(this)
+        toast("正在连接（免授权对话框模式）")
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_VPN) return
+        if (resultCode == RESULT_OK) {
+            EtService.connect(this)
+            toast("授权成功，正在连接")
+        } else {
+            toast("未授权 VPN，无法建立 TUN")
+        }
+        refresh()
+    }
+
+    private fun showConfigEditor() {
+        val edit = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setSingleLine(false)
+            gravity = Gravity.TOP
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setBackgroundColor(Color.WHITE)
+            setText(cfg.rawToml)
+            setHint(cfg.defaultTomlTemplate())
+        }
+        val tip = TextView(this).apply {
+            text = "手动模式：这里写什么就按什么连，组网名/密码也以文件为准；" +
+                "保存后首页两项会跟着文件更新。想回到简单模式就清空这里。"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#718096"))
+            setPadding(dp(4), 0, dp(4), dp(6))
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(edit, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), 0)
+            addView(tip, matchWrap())
+            addView(scroll, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            ))
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("高级配置（TOML，跨端通用）")
+            .setView(box)
+            .setPositiveButton("保存并连接") { _, _ ->
+                val text = edit.text.toString()
+                if (text.isBlank()) {
+                    // 清空 = 回到小白模式，用内置默认节点 + 首页两项
+                    cfg.saveManualToml("")
+                    toast("已回到简单模式，使用内置默认节点")
+                } else {
+                    cfg.saveManualToml(text)
+                }
+                if (cfg.isConfigured) {
+                    EtService.connect(this)
+                    toast("已保存，正在重连")
+                } else {
+                    toast(cfg.configHint)
+                }
+                refresh()
+            }
+            .setNeutralButton("套用默认模板", null)
+            .setNegativeButton("取消", null)
+            .create()
+        styleDialog(dlg)
+        prepareDialogButtons(dlg) {
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                edit.setText(cfg.defaultTomlTemplate())
+                toast("已套用模板（组网名/密码/虚拟IP 已保留）")
+            }
+        }
+        dlg.show()
+    }
+
+    private fun showLogs() {
+        val text = TextView(this).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTextColor(Color.parseColor("#D8E2EE"))
+            setBackgroundColor(Color.parseColor("#1F2733"))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setTextIsSelectable(true)
+            text = CrashLog.read()
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#1F2733"))
+            addView(text, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        var dlg: AlertDialog? = null
+        val actions = row(
+            btn("刷新") {
+                text.text = CrashLog.read()
+                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            },
+            btn("清空") { CrashLog.clear(); text.text = CrashLog.read() },
+            btn("关闭") { dlg?.dismiss() }
+        ).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(actions, matchWrap())
+        }
+        dlg = AlertDialog.Builder(this)
+            .setTitle("运行日志 · ${CrashLog.logPath}")
+            .setView(box)
+            .create()
+        styleDialog(dlg!!)
+        activeLogText = text
+        dlg!!.setOnDismissListener {
+            activeLogText = null
+            handler.removeCallbacks(logRefreshLoop)
+        }
+        dlg!!.show()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        handler.removeCallbacks(logRefreshLoop)
+        handler.postDelayed(logRefreshLoop, 3000)
+    }
+
+    /**
+     * 弹窗尺寸与位置，只有两种形态：
+     *  - 车机横屏（>=900dp 且横屏）：扣掉左侧 80dp 工具栏，在剩余可用区**居中**，用大弹窗
+     *  - 其余（手机 / 平板竖屏 / 平板横屏但窄）：一律按手机模式，近乎满宽、居中
+     *
+     * 历史问题：原来写死 Gravity.TOP|START + x=104dp，弹窗贴在左上角、右侧一大片空白，
+     * 看起来"偏着很奇怪"。绝不能再用 TOP|START。
+     *
+     * 另：居中后弹窗会被系统状态栏/导航栏压住，用 insets 把内容整体内缩。
+     */
+    private fun styleDialog(dlg: AlertDialog) {
+        val window = dlg.window ?: return
+        val lp = window.attributes
+        val c = resources.configuration
+        val landscape = c.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val wDp = c.screenWidthDp
+        val hDp = c.screenHeightDp
+        val car = landscape && wDp >= 900
+
+        if (car) {
+            // ---- 车机横屏 ----
+            val safe = LEFT_SAFE_DP              // 左侧系统工具栏占位
+            val usable = wDp - safe
+            val w = minOf(dp(1080), usable - dp(32))
+            val h = minOf(dp(560), hDp - dp(48))
+            // Gravity.CENTER 下 lp.x 是相对屏幕中心的偏移，把中心推到可用区中心
+            val dx = (safe + usable / 2) - wDp / 2
+            lp.width = w
+            lp.height = h
+            lp.gravity = Gravity.CENTER
+            lp.x = dx
+            lp.y = 0
+        } else {
+            // ---- 手机 / 平板竖屏：同一套手机模式 ----
+            lp.width = (wDp * 0.94f).toInt()
+            lp.height = minOf((hDp * 0.82f).toInt(), dp(640))
+            lp.gravity = Gravity.CENTER
+            lp.x = 0
+            lp.y = 0
+        }
+        window.attributes = lp
+
+        // 内容避开系统状态栏 / 导航栏，否则居中的弹窗会被压住
+        val content = window.decorView.findViewById<ViewGroup>(
+            android.R.id.content
+        ) ?: return
+        content.setOnApplyWindowInsetsListener { v, insets ->
+            val top = insets.systemWindowInsetTop
+            val bottom = insets.systemWindowInsetBottom
+            v.setPadding(v.paddingLeft, top, v.paddingRight, bottom)
+            insets
+        }
+        content.requestApplyInsets()
+    }
+
+    private fun prepareDialogButtons(dlg: AlertDialog, extra: () -> Unit) {
+        dlg.setOnShowListener {
+            listOf(
+                AlertDialog.BUTTON_POSITIVE,
+                AlertDialog.BUTTON_NEUTRAL,
+                AlertDialog.BUTTON_NEGATIVE
+            ).forEach { which ->
+                dlg.getButton(which)?.let { b ->
+                    b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+                    b.minHeight = dp(46)
+                }
+            }
+            extra()
+        }
+    }
+
+    private fun openConsole() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CONTROL_URL)))
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "打开浏览器失败", t)
+            toast("没有浏览器，请访问 $CONTROL_URL")
+        }
+    }
+
+    /** 真正启用/禁用开机广播接收器，不只是写一个偏好值 */
+    private fun syncBootReceiver(enabled: Boolean) {
+        try {
+            val comp = ComponentName(this, BootReceiver::class.java)
+            val target = if (enabled) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            if (packageManager.getComponentEnabledSetting(comp) != target) {
+                packageManager.setComponentEnabledSetting(comp, target, PackageManager.DONT_KILL_APP)
+            }
+        } catch (t: Throwable) {
+            CrashLog.w("设置开机自启失败: ${t.message}")
+        }
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+}

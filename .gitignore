@@ -1,0 +1,23 @@
+# 本地环境配置（含本机 SDK 路径）
+local.properties
+
+# Gradle / 构建产物
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+
+# 部署工具脚本（不随源码发布）
+tools/
+
+# IDE 与系统文件
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# 配置备份 / 调试日志
+*-backup.json
+effective-backup.toml
+*.log

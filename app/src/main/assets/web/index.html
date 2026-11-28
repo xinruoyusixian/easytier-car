@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EasyTier 控制台</title>
+<style>
+  :root{
+    --bg:#f4f6f9; --card:#fff; --line:#e3e8ef; --text:#1f2733; --sub:#6b7684;
+    --brand:#1a9c6b; --brand-d:#128359; --on:#1a9c6b; --off:#9aa5b1;
+    --warn:#d9822b; --danger:#d64545; --shadow:0 2px 12px rgba(20,40,60,.06);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    font-size:15px;line-height:1.5;padding:16px;max-width:720px;margin:0 auto}
+  /* 只有大横屏（平板横放 / 车机 / 桌面）才两栏；竖屏一律按手机单栏 */
+  @media (min-width:900px) and (orientation:landscape){
+    body{max-width:980px;padding:24px 28px}
+    .top h1{font-size:23px}
+    .cards{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+    .cards > .card{margin-bottom:0}
+    .cards > .card.full{grid-column:1 / -1}
+    .sheet{max-width:880px;padding:26px 28px}
+    .sheet .fields{display:grid;grid-template-columns:1fr 1fr;gap:0 20px;align-items:start}
+    .sheet .fields > .field.wide{grid-column:1 / -1}
+    .editor textarea{font-size:14px;padding:20px 28px}
+  }
+  @media (min-width:1400px) and (orientation:landscape){
+    body{max-width:1240px}
+    .sheet{max-width:1000px}
+  }
+  /* 竖屏（手机 + 平板）：单栏、居中、满宽，和手机完全一致 */
+  @media (orientation:portrait){
+    body{max-width:640px}
+    .overlay{padding:16px}
+    .sheet{max-width:640px}
+  }
+  /* 小屏手机：收紧内边距，按钮占满一行更好点 */
+  @media (max-width:400px){
+    body{padding:12px;font-size:14px}
+    .card{padding:14px}
+    .btns .btn{flex:1 1 calc(50% - 10px)}
+  }
+  .top{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+  .top h1{font-size:20px;margin:0;font-weight:650}
+  .top .ver{font-size:12px;color:var(--sub);background:#eef1f5;padding:3px 9px;border-radius:20px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;
+    padding:18px;margin-bottom:14px;box-shadow:var(--shadow)}
+  .status{display:flex;align-items:center;gap:14px}
+  .dot{width:14px;height:14px;border-radius:50%;background:var(--off);flex:none;
+    box-shadow:0 0 0 4px rgba(154,165,177,.15);transition:.3s}
+  .dot.on{background:var(--on);box-shadow:0 0 0 4px rgba(26,156,107,.16)}
+  .dot.err{background:var(--danger);box-shadow:0 0 0 4px rgba(214,69,69,.16)}
+  .status .txt{flex:1}
+  .status .title{font-size:17px;font-weight:600}
+  .status .desc{font-size:13px;color:var(--sub);margin-top:2px}
+  .switch{width:54px;height:31px;border-radius:31px;background:var(--off);border:none;
+    cursor:pointer;position:relative;transition:.25s;flex:none}
+  .switch.on{background:var(--on)}
+  .switch::after{content:"";position:absolute;top:3px;left:3px;width:25px;height:25px;
+    background:#fff;border-radius:50%;transition:.25s;box-shadow:0 1px 4px rgba(0,0,0,.2)}
+  .switch.on::after{left:26px}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px;margin-top:16px}
+  .cell{background:#f8fafb;border:1px solid var(--line);border-radius:10px;padding:12px}
+  .cell .k{font-size:12px;color:var(--sub)}
+  .cell .v{font-size:16px;font-weight:600;margin-top:3px;word-break:break-all}
+  h2{font-size:14px;margin:0 0 12px;color:var(--sub);font-weight:600;
+    text-transform:uppercase;letter-spacing:.5px}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;
+    padding:11px 16px;border-radius:10px;border:1px solid var(--line);background:#fff;
+    color:var(--text);font-size:14px;cursor:pointer;font-weight:500;transition:.15s}
+  .btn:active{transform:scale(.97)}
+  .btn.primary{background:var(--brand);color:#fff;border-color:var(--brand)}
+  .btn.warn{color:var(--warn);border-color:#f0d9bd}
+  .btns{display:flex;gap:10px;flex-wrap:wrap}
+  .peer{display:flex;justify-content:space-between;align-items:center;
+    padding:11px 0;border-bottom:1px solid var(--line)}
+  .peer:last-child{border-bottom:none}
+  .peer .name{font-weight:550}
+  .peer .meta{font-size:12px;color:var(--sub);margin-top:2px}
+  .peer .lat{font-size:13px;color:var(--brand);font-weight:600}
+  .empty{color:var(--sub);font-size:13px;padding:8px 0}
+  .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(20px);
+    background:#1f2733;color:#fff;padding:11px 20px;border-radius:10px;font-size:14px;
+    opacity:0;pointer-events:none;transition:.25s;z-index:99;box-shadow:0 6px 20px rgba(0,0,0,.2)}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .overlay{position:fixed;inset:0;background:rgba(20,30,40,.45);z-index:50;
+    display:none;align-items:center;justify-content:center;padding:24px}
+  .overlay.show{display:flex}
+  .sheet{background:#fff;width:100%;max-width:720px;border-radius:18px;
+    padding:22px;max-height:88vh;overflow:auto;
+    box-shadow:0 12px 40px rgba(0,0,0,.25);margin:auto}
+  .sheet .hd{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px}
+  .sheet .hd h2{color:var(--text);font-size:18px;margin:0;text-transform:none;letter-spacing:0}
+  .x{border:none;background:#eef1f5;width:32px;height:32px;border-radius:50%;
+    font-size:18px;cursor:pointer;color:var(--sub)}
+  .field{margin-bottom:14px}
+  .field label{display:block;font-size:13px;color:var(--sub);margin-bottom:6px}
+  .field input,.field textarea{width:100%;padding:11px 12px;border:1px solid var(--line);
+    border-radius:9px;font-size:14px;font-family:inherit;background:#fbfcfd}
+  .field textarea{min-height:90px;resize:vertical;font-family:ui-monospace,monospace;font-size:13px}
+  .hint{font-size:12px;color:var(--sub);margin-top:5px}
+  /* 全屏 TOML 编辑器 */
+  .editor{position:fixed;inset:0;background:#f4f6f9;z-index:80;display:none;flex-direction:column}
+  .editor.show{display:flex}
+  .editor-hd{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;
+    background:#fff;border-bottom:1px solid var(--line);font-size:17px;font-weight:600}
+  .editor-hd .x{width:38px;height:38px;font-size:22px}
+  .editor textarea{flex:1;margin:0;padding:18px 20px;border:none;outline:none;resize:none;
+    background:#1f2733;color:#e2e8f0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:15px;line-height:1.6;tab-size:2}
+  .editor-foot{display:flex;align-items:center;gap:10px;padding:14px 20px;background:#fff;
+    border-top:1px solid var(--line);flex-wrap:wrap}
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>EasyTier 控制台</h1>
+    <span class="ver" id="ver">v--</span>
+  </div>
+
+  <div class="cards">
+  <div class="card full">
+    <div class="status">
+      <div class="dot" id="dot"></div>
+      <div class="txt">
+        <div class="title" id="stTitle">正在检测…</div>
+        <div class="desc" id="stDesc">读取服务状态</div>
+      </div>
+      <button class="switch" id="sw" aria-label="开关"></button>
+    </div>
+    <div class="grid">
+      <div class="cell"><div class="k">虚拟 IPv4</div><div class="v" id="ipv4">—</div></div>
+      <div class="cell"><div class="k">在线节点</div><div class="v" id="peers">—</div></div>
+      <div class="cell"><div class="k">累计下载 / 上传</div><div class="v" id="traffic">—</div></div>
+      <div class="cell"><div class="k">实时速度 ↓ / ↑</div><div class="v" id="speed">—</div></div>
+      <div class="cell"><div class="k">组网名称</div><div class="v" id="netname">—</div></div>
+    </div>
+    <div class="hint" id="accessTip" style="margin-top:12px">控制页：http://127.0.0.1:9090/</div>
+  </div>
+
+  <div class="card">
+    <h2>操作</h2>
+    <div class="btns">
+      <button class="btn primary" onclick="act('restart')">重启服务</button>
+      <button class="btn" onclick="refresh()">刷新状态</button>
+      <button class="btn" onclick="openCfg()">后台配置</button>
+      <button class="btn primary" onclick="openEditor()">编辑配置</button>
+      <button class="btn" onclick="showLog()">查看日志</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>节点连接</h2>
+    <div id="peerList"><div class="empty">暂无连接信息</div></div>
+  </div>
+  </div>
+
+  <!-- 配置抽屉 -->
+  <div class="overlay" id="ov">
+    <div class="sheet">
+      <div class="hd"><h2>后台配置</h2><button class="x" onclick="closeCfg()">×</button></div>
+      <div class="fields">
+      <div class="field">
+        <label>组网名称 / 组网密码（简单模式，两个就能连）</label>
+        <input id="cfgName" placeholder="组网名称">
+        <input id="cfgSecret" placeholder="组网密码" style="margin-top:8px">
+        <div class="hint">只填这两项即可连通，节点已内置 10 个公共服务器。手动编辑过 TOML 后，这两项会跟着文件走。</div>
+      </div>
+      <div class="field">
+        <label>固定虚拟 IPv4（留空自动分配）</label>
+        <input id="cfgIp" placeholder="10.126.126.x">
+        <label style="margin-top:12px">代理网段（可选）</label>
+        <input id="cfgCidr" placeholder="192.168.40.0/24">
+        <div class="hint">让组网内其他设备能访问车机所在局域网。</div>
+      </div>
+      <div class="field">
+        <label>节点服务器（可编辑，每行一个）</label>
+        <textarea id="cfgPeers" placeholder="tcp://ramon2009.dpdns.org:11010&#10;wss://et.chinokou.cn"></textarea>
+        <div class="hint">留空则使用内置的 10 个默认公共节点。可增删改，保存后立即生效。只预置公共节点，不预置个人组网名/密钥。
+          <a href="javascript:fillDefaultPeers()" style="color:var(--acc);text-decoration:none">填入默认节点</a></div>
+      </div>
+      <div class="field">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="cfgAuto" style="width:auto" checked> 启动后自动连接
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:8px">
+          <input type="checkbox" id="cfgBoot" style="width:auto" checked> 开机自启动
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:8px">
+          <input type="checkbox" id="cfgDhcp" style="width:auto" checked> DHCP 自动分配 IP
+        </label>
+        <div class="hint">开机自启动会启用系统的开机广播接收器；自动连接需要已授权 VPN 权限。</div>
+      </div>
+      <div class="field wide">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="cfgRouteOn" style="width:auto"> 手动指定路由网段
+        </label>
+        <textarea id="cfgRoutes" placeholder="192.168.40.0/24&#10;192.168.1.0/24" style="min-height:70px"></textarea>
+        <div class="hint">开启后只用这里填的网段建路由，不用自动发现的。每行一个，避免把车机全部流量劫持进组网。</div>
+      </div>
+      <div class="field wide">
+        <label>标准配置（跨端通用，iOS / OpenWrt / PC 导出的 TOML 直接粘贴）</label>
+        <textarea id="cfgRaw" style="min-height:150px" placeholder="instance_name = &quot;car&quot;&#10;dhcp = true&#10;listeners = [&quot;tcp://0.0.0.0:11010&quot;, &quot;udp://0.0.0.0:11010&quot;]&#10;&#10;[network_identity]&#10;network_name = &quot;你的组网名称&quot;&#10;network_secret = &quot;你的网络密钥&quot;&#10;&#10;[[peer]]&#10;uri = &quot;wss://et.chinokou.cn&quot;"></textarea>
+        <div class="hint">手动模式：粘贴/编辑后这里写什么就按什么连（组网名、密码也以文件为准），保存后首页两项会同步。想回到简单模式就清空这段再保存。iOS 的 url= 会自动转成 uri=。</div>
+      </div>
+      </div>
+      <div class="btns" style="margin-top:18px">
+        <button class="btn primary" onclick="saveCfg()">保存并重启</button>
+        <button class="btn" onclick="importToml()">导入标准配置</button>
+        <button class="btn" onclick="closeCfg()">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全屏 TOML 编辑器 -->
+  <div class="editor" id="editor">
+    <div class="editor-hd">
+      <div>标准配置编辑器 <span style="font-size:12px;color:#8b98a8;font-weight:400">跨端通用 · iOS/OpenWrt/PC 配置可直接粘贴</span></div>
+      <button class="x" onclick="closeEditor()">×</button>
+    </div>
+    <textarea id="editorText" spellcheck="false" placeholder="dhcp = true&#10;instance_name = &quot;car&quot;&#10;hostname = &quot;car&quot;&#10;listeners = [&quot;tcp://0.0.0.0:11010&quot;, &quot;udp://0.0.0.0:11010&quot;]&#10;&#10;[network_identity]&#10;network_name = &quot;你的组网名称&quot;&#10;network_secret = &quot;你的组网密码&quot;&#10;&#10;[[peer]]&#10;uri = &quot;wss://et.chinokou.cn&quot;"></textarea>
+    <div id="effBox" style="display:none;padding:0 14px 8px">
+      <div style="font-size:12px;color:#8b98a8;margin-bottom:6px">
+        实际下发配置（已自动修正：去掉外来 instance_id、主机名=实例名、/32 网段改 /24）
+      </div>
+      <textarea id="effText" readonly spellcheck="false" style="width:100%;height:150px;font-family:ui-monospace,monospace;font-size:11px;line-height:1.45;border:1px solid #2a3644;border-radius:9px;padding:10px;background:#16202b;color:#9fe8c4;resize:vertical"></textarea>
+      <div style="margin-top:6px"><button class="btn" onclick="copyEffective()" style="font-size:12px;padding:4px 10px">复制生效配置</button></div>
+    </div>
+    <div class="editor-foot">
+      <div class="hint" style="flex:1">自动标准化：iOS 的 url= → uri=，去掉冲突的 instance_id，/32 网段自动改 /24。保存后立即重启连接。</div>
+      <button class="btn" onclick="toggleEffective()">查看生效配置</button>
+      <button class="btn" onclick="fillTemplate()">填入模板</button>
+      <button class="btn" onclick="closeEditor()">取消</button>
+      <button class="btn primary" id="btnSaveEditor" onclick="saveEditor()">保存并连接</button>
+    </div>
+  </div>
+
+  <!-- 日志弹窗 -->
+  <div class="overlay" id="logOv">
+    <div class="sheet">
+      <div class="hd">
+        <h2>运行日志</h2>
+        <button class="x" onclick="closeLog()">×</button>
+      </div>
+      <div class="hint" id="logPath" style="margin-bottom:10px"></div>
+      <textarea id="logText" readonly style="width:100%;height:50vh;font-family:ui-monospace,monospace;font-size:11px;line-height:1.45;border:1px solid var(--line);border-radius:9px;padding:10px;background:#1f2733;color:#d8e2ee"></textarea>
+      <div class="btns" style="margin-top:14px">
+        <button class="btn primary" onclick="downloadLog()">下载日志文件</button>
+        <button class="btn" onclick="loadLog()">刷新</button>
+        <button class="btn warn" onclick="clearLog()">清空</button>
+      </div>
+      <div class="hint" style="margin-top:10px">连接闪退后，重新打开本页面查看最后几条日志即可定位。文件也在车机 /sdcard/Android/data/com.easytier.car/files/ 下。</div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+<script>
+  // API 地址：同源则留空；否则改成 http://车机IP:端口
+  var API = window.ET_API || '';
+  var DEFAULT_PEERS = [
+    'tcp://ramon2009.dpdns.org:11010',
+    'tcp://225284.xyz:11010',
+    'udp://47.120.54.91:11010',
+    'udp://et.basd1.de:22020',
+    'wss://et.chinokou.cn',
+    'https://et-public.lctn.site',
+    'tcp://easytier.weiai.org.cn:11010',
+    'udp://et.basd1.de:11010',
+    'tcp://183.230.36.171:11010',
+    'txt://net.qicwken.top'
+  ];
+  function toast(m){var t=document.getElementById('toast');if(!t)return;t.textContent=m;t.classList.add('show');
+    clearTimeout(t._t);t._t=setTimeout(function(){t.classList.remove('show')},2200);}
+  // 页面脚本一旦抛错，用户看到的就是「按钮全没反应」——直接显示出来，不再静默
+  window.onerror=function(msg,src,line){
+    var b=document.getElementById('jsErr');
+    if(!b){b=document.createElement('div');b.id='jsErr';
+      b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:99999;background:#b3261e;color:#fff;'+
+        'font:12px/1.5 ui-monospace,monospace;padding:8px 12px;white-space:pre-wrap';
+      document.body.appendChild(b);}
+    b.textContent='页面脚本错误：'+msg+'（第 '+line+' 行）';
+    return false;
+  };
+  function serviceHint(){
+    return 'App/服务未运行或 9090 不可达，请先在 App 里点「连接」或「网页控制」';
+  }
+  function api(path,opt){
+    return fetch(API+path,opt||{}).then(function(r){
+      if(!r.ok)throw new Error('HTTP '+r.status);
+      return r.json().catch(function(){throw new Error(serviceHint());});
+    }).catch(function(e){
+      if(/Failed to fetch|NetworkError|TypeError/i.test(e.message||'')){
+        throw new Error(serviceHint());
+      }
+      throw e;
+    });
+  }
+  function fmtBytes(b){if(!b&&b!==0)return '—';b=Number(b);
+    if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' K';
+    if(b<1073741824)return (b/1048576).toFixed(1)+' M';return (b/1073741824).toFixed(2)+' G';}
+  function fmtSpeed(b){return fmtBytes(b)+'/s';}
+
+  function refresh(){
+    api('/api/status').then(function(d){
+      if(d.error)throw new Error(d.error);
+      var on=d.running;
+      var needCfg=(d.configured===false);
+      document.getElementById('dot').className='dot'+(on?' on':(needCfg?' err':''));
+      document.getElementById('sw').classList.toggle('on',!!on);
+      document.getElementById('stTitle').textContent=needCfg?'等待配置':(on?'运行中':'已停止');
+      document.getElementById('stDesc').textContent=needCfg?
+        (d.config_hint||'请先填写网络名称和密钥') :
+        (on?((d.hostname||'EasyTier 已连接')+(d.vpn?' · TUN 已建立':' · TUN 未建立')):
+        (d.service_running?'组网未连接':'服务未运行'));
+      document.getElementById('ipv4').textContent=d.ipv4||'—';
+      document.getElementById('peers').textContent=(d.peers!=null?d.peers:'—');
+      document.getElementById('traffic').textContent='↓ '+fmtBytes(d.rx)+'  ↑ '+fmtBytes(d.tx);
+      document.getElementById('speed').textContent='↓ '+fmtSpeed(d.rx_speed||0)+'  ↑ '+fmtSpeed(d.tx_speed||0);
+      document.getElementById('netname').textContent=d.network_name||'—';
+      document.getElementById('ver').textContent=d.version||'v--';
+      var tip='控制页：http://127.0.0.1:9090/';
+      if(d.local_ip)tip+='　·　局域网：http://'+d.local_ip+':9090/';
+      if(d.http_ready===false)tip='⚠ '+(d.http_error||'HTTP 服务未监听');
+      document.getElementById('accessTip').textContent=tip;
+      var pl=document.getElementById('peerList');
+      if(d.peer_list&&d.peer_list.length){
+        pl.innerHTML=d.peer_list.map(function(p){
+          return '<div class="peer"><div><div class="name">'+(p.hostname||p.ip||'节点')+'</div>'+
+            '<div class="meta">'+(p.ip||'')+' · '+(p.protocol||'')+'</div></div>'+
+            '<div class="lat">'+(p.lat_ms!=null?p.lat_ms+' ms':'')+'</div></div>';
+        }).join('');
+      }else pl.innerHTML='<div class="empty">暂无连接信息</div>';
+    }).catch(function(e){toast('读取状态失败: '+e.message);});
+  }
+
+  document.getElementById('sw').onclick=function(){
+    var on=this.classList.contains('on');
+    act(on?'stop':'start');
+  };
+  function act(cmd){
+    toast('正在执行 '+cmd+'…');
+    api('/api/'+cmd,{method:'POST'}).then(function(d){
+      if(d.error)throw new Error(d.error);
+      toast(cmd+' 成功');setTimeout(refresh,700);
+    }).catch(function(e){toast('失败: '+e.message);});
+  }
+
+  function openCfg(){
+    api('/api/config').then(function(c){
+      currentDeviceName=c.hostname||currentDeviceName;
+      document.getElementById('cfgName').value=c.network_name||'';
+      document.getElementById('cfgSecret').value=c.network_secret||'';
+      document.getElementById('cfgIp').value=c.ipv4||'';
+      var peers=c.peers||[];
+      document.getElementById('cfgPeers').value=peers.length?peers.join('\n'):DEFAULT_PEERS.join('\n');
+      document.getElementById('cfgCidr').value=(c.proxy_networks||[]).join(',');
+      document.getElementById('cfgAuto').checked=!!c.auto_connect;
+      document.getElementById('cfgBoot').checked=(c.boot_auto_start!==false);
+      document.getElementById('cfgDhcp').checked=(c.dhcp!==false);
+      document.getElementById('cfgRaw').value=c.raw_toml||'';
+      if(c.manual_mode){
+        document.getElementById('cfgRaw').placeholder='手动模式：这里写什么就按什么连';
+      }
+      document.getElementById('cfgRouteOn').checked=!!c.manual_routes_on;
+      document.getElementById('cfgRoutes').value=(c.manual_routes||[]).join('\n');
+      document.getElementById('ov').classList.add('show');
+    }).catch(function(e){toast('读取配置失败: '+e.message);});
+  }
+  function closeCfg(){document.getElementById('ov').classList.remove('show');}
+  function fillDefaultPeers(){
+    document.getElementById('cfgPeers').value=DEFAULT_PEERS.join('\n');
+    toast('已填入 '+DEFAULT_PEERS.length+' 个默认节点');
+  }
+  function importToml(){
+    var toml=document.getElementById('cfgRaw').value;
+    if(!toml.trim()){toast('请先粘贴标准 TOML 配置');return;}
+    api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toml:toml})})
+      .then(function(d){if(d.ok===false)throw new Error(d.error||'导入失败');
+        toast('已导入标准配置并重启');closeCfg();setTimeout(refresh,1200);})
+      .catch(function(e){toast('导入失败: '+e.message);});
+  }
+  function saveCfg(){
+    var c={
+      network_name:document.getElementById('cfgName').value.trim(),
+      network_secret:document.getElementById('cfgSecret').value.trim(),
+      ipv4:document.getElementById('cfgIp').value.trim(),
+      peers:document.getElementById('cfgPeers').value.split('\n').map(function(s){return s.trim();}).filter(Boolean),
+      proxy_networks:document.getElementById('cfgCidr').value.split(/[,，\n]/).map(function(s){return s.trim();}).filter(Boolean),
+      auto_connect:document.getElementById('cfgAuto').checked,
+      boot_auto_start:document.getElementById('cfgBoot').checked,
+      dhcp:document.getElementById('cfgDhcp').checked,
+      raw_toml:document.getElementById('cfgRaw').value,
+      manual_mode:false,
+      manual_routes_on:document.getElementById('cfgRouteOn').checked,
+      manual_routes:document.getElementById('cfgRoutes').value.split('\n').map(function(s){return s.trim();}).filter(Boolean)
+    };
+    if(!c.network_name || !c.network_secret){
+      toast('请至少填写组网名称和组网密码');return;
+    }
+    api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)})
+      .then(function(d){if(d.error)throw new Error(d.error);toast('已保存并重启');closeCfg();setTimeout(refresh,900);})
+      .catch(function(e){toast('保存失败: '+e.message);});
+  }
+  function openConsole(){window.open('https://console.easytier.net','_blank');}
+
+  // ---- 全屏配置编辑器 ----
+  function openEditor(){
+    api('/api/config').then(function(c){
+      currentDeviceName=c.hostname||currentDeviceName;
+      document.getElementById('editorText').value=c.raw_toml||defaultToml();
+      document.getElementById('editor').classList.add('show');
+    }).catch(function(e){toast('读取配置失败: '+e.message);});
+  }
+  function closeEditor(){document.getElementById('editor').classList.remove('show');}
+  var currentDeviceName='car';
+  function defaultToml(){return 'dhcp = true\n'+
+    '# instance_id 由 EasyTier 自动生成，请勿手填\n'+
+    'instance_name = "car"\n'+
+    'hostname = "car"\n'+
+    'listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]\n\n'+
+    '[network_identity]\n'+
+    'network_name = "'+(currentNetworkName||'你的组网名称')+'"\n'+
+    'network_secret = "'+(currentNetworkSecret||'你的组网密码')+'"\n\n'+
+    DEFAULT_PEERS.map(function(p){return '[[peer]]\nuri = "'+p+'"';}).join('\n')+'\n\n'+
+    '# 可选：固定虚拟 IP（留空则由 DHCP 自动分配）\n'+
+    '# ipv4 = "10.126.126.2/24"\n'+
+    '# 可选：把车机所在局域网宣告给其他节点\n'+
+    '# [[proxy_network]]\n'+
+    '# cidr = "192.168.1.0/24"\n';}
+  var currentNetworkName='',currentNetworkSecret='';
+  function fillTemplate(){
+    // 组网名/密码用当前已保存的真实值；instance_name/hostname/instance_id 由 App 自动生成
+    api('/api/config').then(function(c){
+      currentNetworkName=c.network_name||'';
+      currentNetworkSecret=c.network_secret||'';
+      var name=(c.hostname||'car');
+      var t=defaultToml()
+        .replace('instance_name = "car"','instance_name = "'+name+'"')
+        .replace('hostname = "car"','hostname = "'+name+'"');
+      document.getElementById('editorText').value=t;
+      toast('已填入模板（身份信息自动生成，不含个人数据）');
+    }).catch(function(){
+      document.getElementById('editorText').value=defaultToml();
+      toast('已填入通用模板（不含个人数据）');
+    });
+  }
+  function saveEditor(){
+    var toml=document.getElementById('editorText').value;
+    if(!toml.trim()){toast('配置为空');return;}
+    var btn=document.getElementById('btnSaveEditor');
+    if(btn){btn.disabled=true;btn.textContent='保存中…';}
+    api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({toml:toml})})
+      .then(function(d){
+        if(d.ok===false)throw new Error(d.error||'保存失败');
+        toast('已保存并连接（手动模式）');
+        // 回显真正生效的配置，让用户确认「保存的东西确实进了核心」
+        if(d.effective_toml){
+          document.getElementById('editorText').value=d.effective_toml;
+          showEffective(d.effective_toml);
+        }
+        setTimeout(refresh,1500);
+      })
+      .catch(function(e){toast('保存失败: '+e.message);})
+      .then(function(){if(btn){btn.disabled=false;btn.textContent='保存并连接';}});
+  }
+
+  /** 生效配置对照面板：明确区分「你编辑的」与「实际下发的」 */
+  function showEffective(toml){
+    var box=document.getElementById('effBox');
+    if(!box)return;
+    box.style.display='block';
+    document.getElementById('effText').value=toml||'';
+  }
+  function toggleEffective(){
+    var box=document.getElementById('effBox');
+    if(box.style.display==='block'){box.style.display='none';return;}
+    api('/api/effective').then(function(d){
+      if(!d.configured){toast(d.hint||'尚未配置完整');}
+      showEffective(d.toml||'（空）');
+    }).catch(function(e){toast('读取失败: '+e.message);});
+  }
+  function copyEffective(){
+    var t=document.getElementById('effText');
+    if(!t||!t.value){toast('暂无内容');return;}
+    t.style.position='static';t.style.opacity='1';t.select();
+    try{document.execCommand('copy');toast('已复制');}catch(e){toast('复制失败，请手动选择');}
+  }
+
+  // ---- 日志：打开后每 3 秒静默刷新，手动刷新也走同一接口 ----
+  var logTimer=null;
+  function showLog(){
+    document.getElementById('logOv').classList.add('show');
+    loadLog();
+    clearInterval(logTimer);
+    logTimer=setInterval(function(){
+      if(document.getElementById('logOv').classList.contains('show'))loadLog(true);
+    },3000);
+  }
+  function closeLog(){
+    document.getElementById('logOv').classList.remove('show');
+    clearInterval(logTimer);logTimer=null;
+  }
+  function loadLog(silent){
+    // 直接读纯文本接口，不走 /api/log 的 JSON 包裹：
+    // 车机浏览器在日志较大/含特殊字符时解析 JSON 会报 Failed to fetch。
+    fetch(API+'/api/log/raw',{cache:'no-store'})
+      .then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text();})
+      .then(function(txt){
+        document.getElementById('logPath').textContent='文件：/sdcard/Android/data/com.easytier.car/files/easytier-car.log';
+        var t=document.getElementById('logText');
+        var atBottom=t.scrollTop+t.clientHeight>=t.scrollHeight-40;
+        t.value=txt||'（日志为空）';
+        if(atBottom)t.scrollTop=t.scrollHeight;
+      })
+      .catch(function(e){
+        var msg=/Failed to fetch|NetworkError|TypeError/i.test(e.message||'')?serviceHint():e.message;
+        if(!silent)toast('读取日志失败：'+msg);
+        var t=document.getElementById('logText');
+        if(!t.value||t.value.indexOf('（')===0)t.value=msg;
+      });
+  }
+  function downloadLog(){
+    var a=document.createElement('a');
+    a.href=API+'/api/log/raw';
+    a.download='easytier-car.log';
+    document.body.appendChild(a);a.click();document.body.removeChild(a);
+    toast('已开始下载');
+  }
+  function clearLog(){
+    api('/api/log/clear',{method:'POST'}).then(function(){toast('已清空');loadLog();})
+      .catch(function(e){toast('失败: '+e.message);});
+  }
+
+  refresh();
+  setInterval(refresh,5000);
+</script>
+</body>
+</html>
