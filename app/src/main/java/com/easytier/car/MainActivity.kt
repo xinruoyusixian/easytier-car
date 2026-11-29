@@ -2,7 +2,10 @@ package com.easytier.car
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -20,6 +23,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -244,7 +248,7 @@ class MainActivity : Activity() {
                 btn("停止服务") { stopServiceByUser() }
             ), matchWrap())
             addView(row(
-                btn("重启连接") { EtService.restart(this@MainActivity); toast("正在重启连接") },
+                btn("调试授权") { showDebugPanel() },
                 btn("刷新") { refresh(); toast("已刷新") }
             ), matchWrap().apply { topMargin = dp(8) })
             addView(row(
@@ -534,16 +538,24 @@ class MainActivity : Activity() {
             null
         }
         if (intent != null) {
-            try {
-                startActivityForResult(intent, REQ_VPN)
-                return
-            } catch (t: Throwable) {
-                // Adayo/Salvator 车机裁掉了 vpndialogs，prepare 返回空 Intent，跳过即可。
-                CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），跳过对话框")
+            // 车机（Adayo/Salvator）裁掉了系统 VPN 授权对话框：
+            // prepare() 会返回一个空 Intent，启动后立刻 CANCELED，导致永远连不上。
+            // 空 Intent（无 component、无 action）一律视为「无对话框」，直接建 TUN。
+            val hasUi = intent.component != null || !intent.action.isNullOrBlank() ||
+                intent.resolveActivity(packageManager) != null
+            if (hasUi) {
+                try {
+                    startActivityForResult(intent, REQ_VPN)
+                    return
+                } catch (t: Throwable) {
+                    CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），跳过对话框")
+                }
+            } else {
+                CrashLog.i("车机无 VPN 授权对话框，直接尝试建立 TUN")
             }
         }
         EtService.connect(this)
-        toast("正在连接（免授权对话框模式）")
+        toast("正在连接（车机免授权对话框模式）")
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -553,7 +565,10 @@ class MainActivity : Activity() {
             EtService.connect(this)
             toast("授权成功，正在连接")
         } else {
-            toast("未授权 VPN，无法建立 TUN")
+            // 车机上空对话框返回 CANCELED 并不代表真被拒绝，仍尝试一次建 TUN；
+            // 真没权限时 EtService 会记录 SecurityException，这里给出可操作的指引。
+            EtService.connect(this)
+            toast("未收到授权确认，已尝试直连；若失败请在系统设置允许 VPN，或执行 appops set com.easytier.car ACTIVATE_VPN allow")
         }
         refresh()
     }
@@ -566,6 +581,10 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setBackgroundColor(Color.WHITE)
+            setTextColor(Color.parseColor("#1B2B3A"))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setTextIsSelectable(true)
             setText(cfg.rawToml)
             setHint(cfg.defaultTomlTemplate())
         }
@@ -580,7 +599,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
             addView(edit, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        val box = LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), 0)
             addView(tip, matchWrap())
@@ -588,36 +607,57 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             ))
         }
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("高级配置（TOML，跨端通用）")
-            .setView(box)
-            .setPositiveButton("保存并连接") { _, _ ->
-                val text = edit.text.toString()
-                if (text.isBlank()) {
-                    // 清空 = 回到小白模式，用内置默认节点 + 首页两项
-                    cfg.saveManualToml("")
-                    toast("已回到简单模式，使用内置默认节点")
-                } else {
-                    cfg.saveManualToml(text)
-                }
-                if (cfg.isConfigured) {
-                    EtService.connect(this)
-                    toast("已保存，正在重连")
-                } else {
-                    toast(cfg.configHint)
-                }
-                refresh()
+        lateinit var dlg: AlertDialog
+        val save: () -> Unit = {
+            val text = edit.text.toString()
+            if (text.isBlank()) {
+                cfg.saveManualToml("")
+                toast("已回到简单模式，使用内置默认节点")
+            } else {
+                cfg.saveManualToml(text)
             }
-            .setNeutralButton("套用默认模板", null)
-            .setNegativeButton("取消", null)
-            .create()
-        styleDialog(dlg)
-        prepareDialogButtons(dlg) {
-            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                edit.setText(cfg.defaultTomlTemplate())
-                toast("已套用模板（组网名/密码/虚拟IP 已保留）")
+            if (cfg.isConfigured) {
+                EtService.connect(this)
+                toast("已保存，正在重连")
+            } else {
+                toast(cfg.configHint)
+            }
+            refresh()
+        }
+        val paste: () -> Unit = {
+            val text = try {
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .primaryClip?.getItemAt(0)?.text?.toString()
+            } catch (_: Throwable) { null }
+            if (text.isNullOrBlank()) toast("剪贴板为空")
+            else {
+                edit.setText(text)
+                toast("已粘贴，可继续编辑")
             }
         }
+        // 车机没有输入法时，用「粘贴剪贴板 + 套用默认模板」也能改配置；
+        // 所有按钮走同一条底部固定按钮条，不再依赖系统对话框按钮。
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(row(
+                btn("保存并连接") { save() },
+                btn("粘贴剪贴板") { paste() }
+            ), matchWrap())
+            addView(row(
+                btn("套用默认模板") {
+                    edit.setText(cfg.defaultTomlTemplate())
+                    toast("已套用模板（组网名/密码/虚拟IP 已保留）")
+                },
+                btn("取消") { dlg.dismiss() }
+            ).apply { setPadding(0, dp(6), 0, 0) }, matchWrap())
+        }
+        dlg = dialogFrame("高级配置（TOML，跨端通用）", content, actions, onShow = {
+            it.window?.setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+            )
+            edit.requestFocus()
+        })
         dlg.show()
     }
 
@@ -740,30 +780,18 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        }
-        var dlg: AlertDialog? = null
+        lateinit var dlg: AlertDialog
         val actions = row(
             btn("刷新") {
                 val fresh = try { EtService.routeTable() } catch (_: Throwable) { JSONArray() }
                 toast(if (fresh.length() > 0) "已刷新：${fresh.length()} 条路由" else "暂无路由信息")
-                // 重新打开以保证表格更新
-                dlg?.dismiss()
+                dlg.dismiss()
                 showRoutes()
             },
-            btn("关闭") { dlg?.dismiss() }
-        ).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
-        box.addView(actions, matchWrap())
-
-        dlg = AlertDialog.Builder(this)
-            .setTitle("路由信息 · ${list.length()} 条")
-            .setView(box)
-            .create()
-        styleDialog(dlg!!)
-        prepareDialogButtons(dlg!!) {}
-        dlg!!.show()
+            btn("关闭") { dlg.dismiss() }
+        )
+        dlg = dialogFrame("路由信息 · ${list.length()} 条", scroll, actions)
+        dlg.show()
     }
 
     private fun showLogs() {
@@ -781,7 +809,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#1F2733"))
             addView(text, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
-        var dlg: AlertDialog? = null
+        lateinit var dlg: AlertDialog
         var scrollBtn: Button? = null
         scrollBtn = btn("暂停滚动") {
             logAutoScroll = !logAutoScroll
@@ -806,27 +834,18 @@ class MainActivity : Activity() {
             },
             btn("清空") { CrashLog.clear(); text.text = coloredLog() },
             scrollBtn!!,
-            btn("关闭") { dlg?.dismiss() }
-        ).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
+            btn("关闭") { dlg.dismiss() }
+        )
 
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(actions, matchWrap())
-        }
-        dlg = AlertDialog.Builder(this)
-            .setTitle("运行日志 · ${CrashLog.logPath}")
-            .setView(box)
-            .create()
-        styleDialog(dlg!!)
+        dlg = dialogFrame("运行日志 · ${CrashLog.logPath}", scroll, actions)
         activeLogText = text
         activeLogScroll = scroll
-        dlg!!.setOnDismissListener {
+        dlg.setOnDismissListener {
             activeLogText = null
             activeLogScroll = null
             handler.removeCallbacks(logRefreshLoop)
         }
-        dlg!!.show()
+        dlg.show()
         scroll.post {
             val child = scroll.getChildAt(0)
             if (child != null) scroll.scrollTo(0, maxOf(0, child.height - scroll.height))
@@ -836,62 +855,234 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 弹窗尺寸与位置，只有两种形态：
-     *  - 车机横屏（>=900dp 且横屏）：扣掉左侧 80dp 工具栏，在剩余可用区**居中**，用大弹窗
-     *  - 其余（手机 / 平板竖屏 / 平板横屏但窄）：一律按手机模式，近乎满宽、居中
+     * 编辑配置 / 路由信息 / 日志三个弹窗共用的**唯一骨架**：
+     *   标题 + 内容区(weight=1，内部自己滚) + 底部固定按钮条(wrap_content)。
+     * 好处：底部按钮永远在窗口里、不会被内容挤出去，三个弹窗表现一致。
      *
-     * 历史问题：原来写死 Gravity.TOP|START + x=104dp，弹窗贴在左上角、右侧一大片空白，
-     * 看起来"偏着很奇怪"。绝不能再用 TOP|START。
-     *
-     * 另：居中后弹窗会被系统状态栏/导航栏压住，用 insets 把内容整体内缩。
+     * @param onShow 需要在弹窗显示后做的额外事（如隐藏软键盘、请求焦点）
      */
-    private fun styleDialog(dlg: AlertDialog) {
-        val window = dlg.window ?: return
-        val lp = window.attributes
-        val c = resources.configuration
-        val landscape = c.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val wDp = c.screenWidthDp
-        val hDp = c.screenHeightDp
-        val car = landscape && wDp >= 900
+    private fun dialogFrame(
+        title: String,
+        content: View,
+        actions: View,
+        onShow: ((AlertDialog) -> Unit)? = null
+    ): AlertDialog {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+            addView(content, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            ))
+            addView(actions, matchWrap())
+        }
+        val dlg = AlertDialog.Builder(this).setTitle(title).setView(box).create()
+        dlg.setOnShowListener {
+            applyFixedWindow(dlg)
+            onShow?.invoke(dlg)
+        }
+        return dlg
+    }
 
-        // 宽度统一为屏幕宽度的 90%；高度按真实像素算（hDp 是 dp，必须经 dp() 转 px）。
-        // 历史 bug：曾把 hDp 当 px 用，车机 density=1 时弹窗只有约 200px 高，底部按钮被挤出屏幕。
-        val screenHpx = dp(hDp)
-        lp.width = dp((wDp * 0.9f).toInt())
-        lp.height = minOf(if (car) dp(620) else dp(660), (screenHpx * 0.82f).toInt())
+    /**
+     * 在 show 之后强制固定窗口尺寸。
+     * 历史坑：只在 show() 前写 window.attributes 会被系统按内容重新测量覆盖，
+     * 日志越刷越长时窗口就跟着变高、把底部按钮挤出屏幕。show 后用 setLayout 才是准的。
+     */
+    private fun applyFixedWindow(dlg: AlertDialog) {
+        val window = dlg.window ?: return
+        val c = resources.configuration
+        val wDp = c.screenWidthDp
+        val car = c.orientation == Configuration.ORIENTATION_LANDSCAPE && wDp >= 900
+        val wPx = dp((wDp * 0.9f).toInt())
+        val hPx = minOf(if (car) dp(620) else dp(660), (dp(c.screenHeightDp) * 0.82f).toInt())
+
+        val lp = window.attributes
         lp.gravity = Gravity.CENTER
-        // 车机横屏左侧有系统工具栏占位，把弹窗中心推到可用区中心，避免被遮挡
+        // 车机横屏左侧有系统工具栏占位，把中心推到可用区中心；绝不用 TOP|START
         lp.x = if (car) LEFT_SAFE_DP / 2 else 0
         lp.y = 0
         window.attributes = lp
+        window.setLayout(wPx, hPx) // 固定宽高，内容变化不再改变窗口
 
-        // 只避开顶部状态栏；不再加 bottom padding，否则车机上底部按钮会被挤出可视区
         val content = window.decorView.findViewById<ViewGroup>(
             android.R.id.content
         ) ?: return
         content.setOnApplyWindowInsetsListener { v, insets ->
-            val top = insets.systemWindowInsetTop
-            v.setPadding(v.paddingLeft, top, v.paddingRight, 0)
+            v.setPadding(v.paddingLeft, insets.systemWindowInsetTop, v.paddingRight, 0)
             insets
         }
         content.requestApplyInsets()
     }
 
-    private fun prepareDialogButtons(dlg: AlertDialog, extra: () -> Unit) {
-        dlg.setOnShowListener {
-            listOf(
-                AlertDialog.BUTTON_POSITIVE,
-                AlertDialog.BUTTON_NEUTRAL,
-                AlertDialog.BUTTON_NEGATIVE
-            ).forEach { which ->
-                dlg.getButton(which)?.let { b ->
-                    b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
-                    b.minHeight = dp(46)
+    // ---------- 调试工具：自动识别 IP + 预制/自定义 shell 命令 ----------
+
+    private fun localIps(): List<String> {
+        val out = mutableListOf<String>()
+        try {
+            val en = java.net.NetworkInterface.getNetworkInterfaces()
+            while (en.hasMoreElements()) {
+                val ni = en.nextElement()
+                val addrs = ni.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val a = addrs.nextElement()
+                    if (a is java.net.Inet4Address && !a.isLoopbackAddress && !a.isLinkLocalAddress) {
+                        val s = a.hostAddress ?: ""
+                        if (s.isNotBlank() && !out.contains(s)) out.add(s)
+                    }
                 }
             }
-            extra()
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    private fun hasRoot(): Boolean = try {
+        val p = Runtime.getRuntime().exec(arrayOf("su", "0", "id"))
+        val out = p.inputStream.bufferedReader().use { it.readText() }
+        p.waitFor(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
+        out.contains("uid=0")
+    } catch (_: Throwable) { false }
+
+    private fun execShell(cmd: String, root: Boolean): String {
+        val argv = if (root) arrayOf("su", "0", "sh", "-c", cmd)
+                   else arrayOf("sh", "-c", cmd)
+        return try {
+            val p = Runtime.getRuntime().exec(argv)
+            val out = p.inputStream.bufferedReader().use { it.readText() }
+            val err = p.errorStream.bufferedReader().use { it.readText() }
+            val done = p.waitFor(8000, java.util.concurrent.TimeUnit.MILLISECONDS)
+            if (!done) {
+                p.destroy()
+                "（执行超过 8 秒，已中断）\n$out$err".trim()
+            } else {
+                (out + err).trim().ifEmpty { "（无输出，命令已执行）" }
+            }
+        } catch (t: Throwable) {
+            "执行失败：${t.message}"
         }
     }
+
+    private fun copyText(s: String, label: String) {
+        try {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText(label, s))
+            toast("已复制：$s")
+        } catch (t: Throwable) {
+            toast("复制失败：${t.message}")
+        }
+    }
+
+    private fun showDebugPanel() {
+        val ips = localIps()
+        val root = hasRoot()
+        val result = TextView(this).apply {
+            text = "调试终端就绪。有 root：${if (root) "是（命令自动 su 执行）" else "否（请复制命令到电脑 adb 执行）"}"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#D8E2EE"))
+            setBackgroundColor(Color.parseColor("#1F2733"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setTextIsSelectable(true)
+        }
+        fun runCmd(cmd: String) {
+            result.text = "$ $cmd\n执行中…"
+            Thread {
+                val out = execShell(cmd, root)
+                runOnUiThread { result.text = "$ $cmd\n$out" }
+            }.start()
+        }
+
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(8))
+        }
+        // 自动识别的 IP：点一下复制 adb connect 命令
+        inner.addView(TextView(this).apply {
+            text = if (ips.isEmpty()) "未识别到本机 IP" else "本机 IP（点击复制 adb connect 命令）："
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#718096"))
+        }, matchWrap())
+        if (ips.isEmpty()) {
+            inner.addView(TextView(this).apply {
+                text = "请确认 WiFi/以太网已连接"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                setTextColor(Color.parseColor("#8A97A8"))
+            }, matchWrap())
+        } else {
+            for (ip in ips) {
+                inner.addView(btn("adb connect $ip:5555") {
+                    copyText("adb connect $ip:5555", "adb")
+                }.apply { setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f) }, matchWrap().apply { topMargin = dp(4) })
+            }
+        }
+
+        inner.addView(TextView(this).apply {
+            text = "─ 预制命令（点「执行」运行，「复制」到电脑 adb）─"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#718096"))
+            setPadding(0, dp(10), 0, dp(4))
+        }, matchWrap())
+        val presets = listOf(
+            "允许 VPN 授权" to "appops set com.easytier.car ACTIVATE_VPN allow",
+            "查看 VPN 授权" to "appops get com.easytier.car ACTIVATE_VPN",
+            "查看 adb 端口" to "getprop service.adb.tcp.port",
+            "开启无线 adb(5555)" to "setprop service.adb.tcp.port 5555; stop adbd; start adbd",
+            "EasyTier 进程" to "ps -A | grep -i easytier",
+            "TUN 虚拟 IP" to "ip addr | grep -A3 tun0"
+        )
+        for ((label, cmd) in presets) {
+            inner.addView(row(
+                btn(label) { runCmd(cmd) },
+                btn("复制") { copyText(cmd, label) }
+            ).apply {
+                setPadding(0, dp(2), 0, 0)
+                getChildAt(0).layoutParams = LinearLayout.LayoutParams(0, dp(42), 2f)
+                getChildAt(1).layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+            }, matchWrap())
+        }
+
+        inner.addView(TextView(this).apply {
+            text = "─ 自定义命令 ─"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#718096"))
+            setPadding(0, dp(10), 0, dp(4))
+        }, matchWrap())
+        val cmdInput = EditText(this).apply {
+            hint = "例如：appops get com.easytier.car ACTIVATE_VPN"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTextColor(Color.parseColor("#1B2B3A"))
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isSingleLine = true
+        }
+        inner.addView(cmdInput, matchWrap())
+        inner.addView(row(
+            btn("执行") {
+                val c = cmdInput.text.toString().trim()
+                if (c.isEmpty()) toast("请输入命令") else runCmd(c)
+            },
+            btn("复制") {
+                val c = cmdInput.text.toString().trim()
+                if (c.isEmpty()) toast("请输入命令") else copyText(c, "cmd")
+            }
+        ).apply { setPadding(0, dp(6), 0, 0) }, matchWrap())
+
+        inner.addView(TextView(this).apply {
+            text = "─ 执行结果 ─"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#718096"))
+            setPadding(0, dp(10), 0, dp(4))
+        }, matchWrap())
+        inner.addView(result, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(180)).apply { topMargin = dp(2) })
+
+        val content = ScrollView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(inner, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val actions = row(btn("关闭") { debugDlg?.dismiss() })
+        debugDlg = dialogFrame("调试工具", content, actions)
+        debugDlg!!.show()
+    }
+
+    private var debugDlg: AlertDialog? = null
 
     private fun openConsole() {
         try {
