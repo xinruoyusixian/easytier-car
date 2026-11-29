@@ -67,11 +67,16 @@ class MainActivity : Activity() {
     }
 
     private var activeLogText: TextView? = null
+    private var activeLogScroll: ScrollView? = null
+    private var logAutoScroll = true
     private val logRefreshLoop = object : Runnable {
         override fun run() {
             val tv = activeLogText
             if (tv != null) {
                 tv.text = coloredLog()
+                if (logAutoScroll) activeLogScroll?.post {
+                    activeLogScroll?.fullScroll(View.FOCUS_DOWN)
+                }
                 handler.postDelayed(this, 3000)
             }
         }
@@ -753,6 +758,7 @@ class MainActivity : Activity() {
     }
 
     private fun showLogs() {
+        logAutoScroll = true
         val text = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
@@ -767,12 +773,19 @@ class MainActivity : Activity() {
             addView(text, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         var dlg: AlertDialog? = null
+        var scrollBtn: Button? = null
+        scrollBtn = btn("暂停滚动") {
+            logAutoScroll = !logAutoScroll
+            scrollBtn?.text = if (logAutoScroll) "暂停滚动" else "恢复滚动"
+            if (logAutoScroll) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        }
         val actions = row(
             btn("刷新") {
                 text.text = coloredLog()
-                scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                if (logAutoScroll) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             },
             btn("清空") { CrashLog.clear(); text.text = coloredLog() },
+            scrollBtn!!,
             btn("关闭") { dlg?.dismiss() }
         ).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
 
@@ -787,8 +800,10 @@ class MainActivity : Activity() {
             .create()
         styleDialog(dlg!!)
         activeLogText = text
+        activeLogScroll = scroll
         dlg!!.setOnDismissListener {
             activeLogText = null
+            activeLogScroll = null
             handler.removeCallbacks(logRefreshLoop)
         }
         dlg!!.show()
