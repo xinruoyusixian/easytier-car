@@ -22,6 +22,7 @@ import java.net.NetworkInterface
 import java.util.LinkedHashSet
 import android.os.IBinder
 import android.util.Log
+import android.widget.Toast
 import com.easytier.jni.EasyTierJNI
 import org.json.JSONArray
 import org.json.JSONObject
@@ -109,6 +110,9 @@ class EtService : Service() {
             return s
         }
 
+        /** 开机自启时用户没盯着界面，用 toast 告知"已开始自启"，连接结果由服务内再提示一次 */
+        private var bootToastPending = false
+
         /** 开机自启：已授权 VPN 且配置了自动连接才拉起 */
         fun autoStartIfNeeded(ctx: Context) {
             val cfg = ConfigStore(ctx)
@@ -132,7 +136,18 @@ class EtService : Service() {
             } catch (t: Throwable) {
                 Log.w(TAG, "VPN prepare 异常，仍尝试自启: ${t.message}")
             }
+            bootToastPending = true
+            showToast(ctx, "EasyTier 开机自启中，正在连接…")
             start(ctx)
+        }
+
+        /** 开机阶段没有界面，用 toast 直接告知用户；Service 起来后由 monitor 补一条连接结果 */
+        private fun showToast(ctx: Context, msg: String) {
+            try {
+                Toast.makeText(ctx.applicationContext, msg, Toast.LENGTH_LONG).show()
+            } catch (t: Throwable) {
+                Log.w(TAG, "自启 toast 失败: ${t.message}")
+            }
         }
     }
 
@@ -168,6 +183,9 @@ class EtService : Service() {
     private val restartLock = Any()
     @Volatile
     private var restarting = false
+    /** 开机自启的连接结果只提示一次：连上显示虚拟 IP，超时显示失败原因 */
+    private var bootResultNotified = false
+    private var bootResultAt = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -248,6 +266,12 @@ class EtService : Service() {
         startedAt = System.currentTimeMillis()
         instanceStartedAt = startedAt
         acquireWakeLock()
+        // 承接开机自启的 toast：把 bootToastPending 转为"待提示连接结果"
+        if (bootToastPending) {
+            bootToastPending = false
+            bootResultNotified = false
+            bootResultAt = System.currentTimeMillis()
+        }
         startMonitor()
         running = true
         CrashLog.i("服务已启动，HTTP 端口 $PORT")
@@ -486,6 +510,22 @@ class EtService : Service() {
                     if (!st.optBoolean("running", false)) {
                         lastError = st.optString("error").ifBlank { "实例未运行" }
                     }
+
+                    // 开机自启只提示一次结果：连上(有虚拟IP) 或 超过 40 秒仍未连上
+                    if (!bootResultNotified && bootResultAt > 0L) {
+                        val elapsed = System.currentTimeMillis() - bootResultAt
+                        when {
+                            runningNow && ip != null -> {
+                                bootResultNotified = true
+                                showToast("EasyTier 自启成功，虚拟 IP ${ip!!.substringBefore('/')}")
+                            }
+                            elapsed > 40_000L -> {
+                                bootResultNotified = true
+                                val why = lastError?.takeIf { it.isNotBlank() } ?: "尚未连上"
+                                showToast("EasyTier 自启未连接：$why")
+                            }
+                        }
+                    }
                 } catch (t: Throwable) {
                     Log.w(TAG, "监控异常", t)
                 }
@@ -523,6 +563,17 @@ class EtService : Service() {
             stopService(Intent(this, EtVpnService::class.java))
         } catch (t: Throwable) {
             Log.w(TAG, "停止 VPN 异常", t)
+        }
+    }
+
+    /** 服务内提示（monitor 线程调用，须切回主线程弹 toast） */
+    private fun showToast(msg: String) {
+        mainHandler.post {
+            try {
+                Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+            } catch (t: Throwable) {
+                Log.w(TAG, "toast 失败: ${t.message}")
+            }
         }
     }
 
