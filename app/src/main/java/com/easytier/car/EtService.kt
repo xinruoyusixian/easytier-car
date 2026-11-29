@@ -58,8 +58,20 @@ class EtService : Service() {
             else ctx.startService(i)
         }
 
-        fun start(ctx: Context) = send(ctx, ACTION_START)
-        fun stop(ctx: Context) = ctx.stopService(Intent(ctx, EtService::class.java))
+        /** 自动拉起（Activity 重建 / 保活广播 / 开机）：用户主动停止过就一律不再拉起 */
+        fun start(ctx: Context) {
+            if (ConfigStore(ctx).userStopped) {
+                Log.i(TAG, "用户已主动停止服务，跳过自动拉起")
+                return
+            }
+            send(ctx, ACTION_START)
+        }
+
+        /**
+         * 用户主动点「停止服务」：必须带 ACTION_STOP 交给 onStartCommand，
+         * 直接 stopService 不会执行 doStop()，VPN/JNI 和用户停止标志都不会处理。
+         */
+        fun stop(ctx: Context) = send(ctx, ACTION_STOP)
 
         /** App 主页按钮：连接 / 断开 / 重启，只动组网，不杀 HTTP 服务 */
         fun connect(ctx: Context) = send(ctx, ACTION_CONNECT)
@@ -100,6 +112,10 @@ class EtService : Service() {
         /** 开机自启：已授权 VPN 且配置了自动连接才拉起 */
         fun autoStartIfNeeded(ctx: Context) {
             val cfg = ConfigStore(ctx)
+            if (cfg.userStopped) {
+                Log.i(TAG, "用户曾主动停止服务，开机/升级不自启")
+                return
+            }
             if (!cfg.autoConnect) {
                 Log.i(TAG, "auto_connect=false，跳过自启")
                 return
@@ -131,8 +147,6 @@ class EtService : Service() {
     private var httpReady = false
     private var startedAt = 0L
     private var wakeLock: PowerManager.WakeLock? = null
-    /** 用户主动点了「停止服务」：区分于被系统清理，后者要自动拉起 */
-    private var userStopped = false
     private var lastSampleRx = 0L
     private var lastSampleTx = 0L
     private var lastSampleAt = 0L
@@ -164,11 +178,29 @@ class EtService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> doStop()
+            ACTION_STOP -> {
+                doStop()
+                // 用户主动停止：不要 STICKY，避免系统把服务重新拉起来
+                return START_NOT_STICKY
+            }
             ACTION_DISCONNECT -> stopEasyTierOnly()
-            ACTION_CONNECT -> if (!running) doStart() else startEasyTierInstance()
-            ACTION_RESTART -> if (!running) doStart() else restartEasyTier()
-            else -> doStart()
+            ACTION_CONNECT -> {
+                cfg.userStopped = false
+                if (!running) doStart() else startEasyTierInstance()
+            }
+            ACTION_RESTART -> {
+                cfg.userStopped = false
+                if (!running) doStart() else restartEasyTier()
+            }
+            else -> {
+                if (cfg.userStopped) {
+                    CrashLog.i("用户已主动停止服务，本次自动启动被拦截")
+                    stopSelf()
+                    // 故意返回 NOT_STICKY：避免刚拦下来又被系统重建
+                    return START_NOT_STICKY
+                }
+                doStart()
+            }
         }
         return START_STICKY
     }
@@ -207,7 +239,6 @@ class EtService : Service() {
     private fun doStart() {
         if (running) return
         stopping = false
-        userStopped = false
         startedAt = System.currentTimeMillis()
         acquireWakeLock()
         startMonitor()
@@ -244,8 +275,11 @@ class EtService : Service() {
 
     private fun doStop() {
         stopping = true
-        userStopped = true
+        // 先持久化用户意图，再拆 VPN / 实例，防止 onDestroy 或保活广播在这一瞬间把服务拉回来
+        cfg.userStopped = true
         running = false
+        // 取消已排队的网络恢复重连，否则服务停掉后 2.5 秒又会被拉起
+        mainHandler.removeCallbacksAndMessages(null)
         stopVpn()
         try {
             EasyTierJNI.stopAllInstances()
@@ -367,7 +401,7 @@ class EtService : Service() {
                     val healthy = st.optBoolean("running", false) && ip != null && lastIpv4 != null
                     if (healthy) {
                         unhealthyCount = 0
-                    } else if (cfg.autoConnect && cfg.isConfigured) {
+                    } else if (cfg.autoConnect && cfg.isConfigured && !cfg.userStopped) {
                         val now = System.currentTimeMillis()
                         unhealthyCount++
                         if (unhealthyCount >= 3 && now - lastReconnectAt > 15000) {
@@ -839,6 +873,8 @@ class EtService : Service() {
                         "application/json"
                     )
                 } else {
+                    // 网页点「启动」也是用户主动恢复，清掉手动停止标志
+                    cfg.userStopped = false
                     // doStart 里的 monitor 线程会拉起实例，避免这里重复 runNetworkInstance
                     if (!running) doStart() else startEasyTierInstance()
                     Pair("{\"ok\":true}", "application/json")
@@ -997,12 +1033,12 @@ class EtService : Service() {
     }
 
     private fun scheduleReconnect(reason: String) {
-        if (!cfg.autoConnect || !cfg.isConfigured) return
+        if (cfg.userStopped || !cfg.autoConnect || !cfg.isConfigured) return
         val now = System.currentTimeMillis()
         if (now < callbackSilenceUntil || now - lastReconnectAt < 5000) return
         lastReconnectAt = now
         mainHandler.postDelayed({
-            if (instance === this && !stopping && cfg.autoConnect && cfg.isConfigured) {
+            if (instance === this && !stopping && !cfg.userStopped && cfg.autoConnect && cfg.isConfigured) {
                 CrashLog.i("网络变化触发自动重连: $reason")
                 restartEasyTier()
             }
@@ -1030,8 +1066,8 @@ class EtService : Service() {
         releaseWakeLock()
         if (instance === this) instance = null
         super.onDestroy()
-        // 被系统杀掉后尽量自恢复：配置完整时重新拉起（用户主动「停止服务」则由 stopping 区分）
-        if (cfg.isConfigured && cfg.autoConnect && !userStopped) {
+        // 被系统杀掉后尽量自恢复；用户主动「停止服务」的标志是持久化的，进程重启也有效
+        if (cfg.isConfigured && cfg.autoConnect && !cfg.userStopped) {
             try {
                 start(applicationContext)
             } catch (t: Throwable) {

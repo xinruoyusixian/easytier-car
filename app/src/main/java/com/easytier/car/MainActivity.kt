@@ -194,7 +194,11 @@ class MainActivity : Activity() {
             ), matchWrap().apply { topMargin = dp(8) })
             addView(row(
                 btn("查看日志") { showLogs() },
-                btn("停止服务") { EtService.stop(this@MainActivity); toast("服务已停止"); refresh() }
+                btn("停止服务") {
+                    EtService.stop(this@MainActivity)
+                    toast("服务已停止，自动保活不再连接；点「连接」恢复")
+                    handler.postDelayed({ refresh() }, 800)
+                }
             ), matchWrap().apply { topMargin = dp(8) })
         }
 
@@ -426,6 +430,9 @@ class MainActivity : Activity() {
                 .append("  ↑ ").append(fmtSpeed(st.optLong("tx_speed", 0))).append("\n")
             append("控制页：").append(http).append("\n")
             if (err.isNotBlank()) append("提示：").append(err)
+            if (cfg.userStopped && !st.optBoolean("service_running", false)) {
+                append("提示：已手动停止，保活不会自动连回；点「连接」才会重新组网\n")
+            }
         }
         // 手动模式下首页两项只读展示，避免改了不生效造成困惑
         val manual = cfg.manualMode
@@ -460,7 +467,6 @@ class MainActivity : Activity() {
     // ---------- 操作 ----------
 
     private fun connect() {
-        EtService.start(this)
         if (!cfg.isConfigured) {
             toast("请先填写标准配置")
             showConfigEditor()

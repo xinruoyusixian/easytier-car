@@ -42,6 +42,8 @@ class ConfigStore(ctx: Context) {
         private const val K_PEERS = "peers"
         private const val K_PROXY = "proxy_networks"
         private const val K_AUTO = "auto_connect"
+        /** 用户主动停止服务：持久化，进程重启/开机后保活仍不得自动连回来 */
+        private const val K_USER_STOPPED = "user_stopped"
         private const val K_BOOT = "boot_auto_start"
         private const val K_DHCP = "dhcp_enabled"
         private const val K_RAW = "raw_toml"
@@ -111,6 +113,15 @@ class ConfigStore(ctx: Context) {
     var autoConnect: Boolean
         get() = sp.getBoolean(K_AUTO, true)
         set(v) = sp.edit().putBoolean(K_AUTO, v).apply()
+
+    /**
+     * 用户主动点了「停止服务」。与 auto_connect 分开存：
+     * auto_connect 是长期偏好，user_stopped 是本次意图，只有用户再次点「连接」才清除。
+     * 保活广播、开机自启、Activity 重建、网络恢复、服务被系统杀后的自恢复都要看它。
+     */
+    var userStopped: Boolean
+        get() = sp.getBoolean(K_USER_STOPPED, false)
+        set(v) = sp.edit().putBoolean(K_USER_STOPPED, v).apply()
 
     /** 开机自启开关：同时控制 BootReceiver 组件是否启用 */
     var bootAutoStart: Boolean
