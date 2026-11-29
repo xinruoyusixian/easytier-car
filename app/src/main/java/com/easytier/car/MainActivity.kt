@@ -72,10 +72,19 @@ class MainActivity : Activity() {
     private val logRefreshLoop = object : Runnable {
         override fun run() {
             val tv = activeLogText
-            if (tv != null) {
+            val sv = activeLogScroll
+            if (tv != null && sv != null) {
+                // 刷新前记位置：setText 会把 ScrollView 拉回顶部，刷新后必须恢复，
+                // 否则「跳到顶 → 又 fullScroll 到底」来回跳。
+                val oldY = sv.scrollY
                 tv.text = coloredLog()
-                if (logAutoScroll) activeLogScroll?.post {
-                    activeLogScroll?.fullScroll(View.FOCUS_DOWN)
+                sv.post {
+                    if (logAutoScroll) {
+                        val child = sv.getChildAt(0)
+                        if (child != null) sv.scrollTo(0, maxOf(0, child.height - sv.height))
+                    } else {
+                        sv.scrollTo(0, oldY)
+                    }
                 }
                 handler.postDelayed(this, 3000)
             }
@@ -777,12 +786,23 @@ class MainActivity : Activity() {
         scrollBtn = btn("暂停滚动") {
             logAutoScroll = !logAutoScroll
             scrollBtn?.text = if (logAutoScroll) "暂停滚动" else "恢复滚动"
-            if (logAutoScroll) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            if (logAutoScroll) scroll.post {
+                val child = scroll.getChildAt(0)
+                if (child != null) scroll.scrollTo(0, maxOf(0, child.height - scroll.height))
+            }
         }
         val actions = row(
             btn("刷新") {
+                val oldY = scroll.scrollY
                 text.text = coloredLog()
-                if (logAutoScroll) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+                scroll.post {
+                    if (logAutoScroll) {
+                        val child = scroll.getChildAt(0)
+                        if (child != null) scroll.scrollTo(0, maxOf(0, child.height - scroll.height))
+                    } else {
+                        scroll.scrollTo(0, oldY)
+                    }
+                }
             },
             btn("清空") { CrashLog.clear(); text.text = coloredLog() },
             scrollBtn!!,
@@ -807,7 +827,10 @@ class MainActivity : Activity() {
             handler.removeCallbacks(logRefreshLoop)
         }
         dlg!!.show()
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        scroll.post {
+            val child = scroll.getChildAt(0)
+            if (child != null) scroll.scrollTo(0, maxOf(0, child.height - scroll.height))
+        }
         handler.removeCallbacks(logRefreshLoop)
         handler.postDelayed(logRefreshLoop, 3000)
     }
@@ -831,27 +854,24 @@ class MainActivity : Activity() {
         val hDp = c.screenHeightDp
         val car = landscape && wDp >= 900
 
-        // 宽度统一为屏幕宽度的 90%
+        // 宽度统一为屏幕宽度的 90%；高度按真实像素算（hDp 是 dp，必须经 dp() 转 px）。
+        // 历史 bug：曾把 hDp 当 px 用，车机 density=1 时弹窗只有约 200px 高，底部按钮被挤出屏幕。
+        val screenHpx = dp(hDp)
         lp.width = dp((wDp * 0.9f).toInt())
-        lp.height = if (car) {
-            minOf(dp(560), hDp - dp(48))
-        } else {
-            minOf((hDp * 0.82f).toInt(), dp(640))
-        }
+        lp.height = minOf(if (car) dp(620) else dp(660), (screenHpx * 0.82f).toInt())
         lp.gravity = Gravity.CENTER
         // 车机横屏左侧有系统工具栏占位，把弹窗中心推到可用区中心，避免被遮挡
         lp.x = if (car) LEFT_SAFE_DP / 2 else 0
         lp.y = 0
         window.attributes = lp
 
-        // 内容避开系统状态栏 / 导航栏，否则居中的弹窗会被压住
+        // 只避开顶部状态栏；不再加 bottom padding，否则车机上底部按钮会被挤出可视区
         val content = window.decorView.findViewById<ViewGroup>(
             android.R.id.content
         ) ?: return
         content.setOnApplyWindowInsetsListener { v, insets ->
             val top = insets.systemWindowInsetTop
-            val bottom = insets.systemWindowInsetBottom
-            v.setPadding(v.paddingLeft, top, v.paddingRight, bottom)
+            v.setPadding(v.paddingLeft, top, v.paddingRight, 0)
             insets
         }
         content.requestApplyInsets()
