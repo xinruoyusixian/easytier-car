@@ -525,6 +525,12 @@ class MainActivity : Activity() {
 
     // ---------- 操作 ----------
 
+    /**
+     * 连接分级授权（面向"新用户没电脑、车机没对话框"的死循环）：
+     *  1. prepare() 返回 null → 已授权，直接建 TUN
+     *  2. 返回有效 Intent（有授权框）→ 弹系统对话框，走 onActivityResult
+     *  3. 返回空 Intent（车机裁了对话框）→ 有 root 就自动 su 授权再连；没 root 弹引导页
+     */
     private fun connect() {
         if (!cfg.isConfigured) {
             toast("请先填写标准配置")
@@ -537,25 +543,85 @@ class MainActivity : Activity() {
             CrashLog.w("VpnService.prepare 异常: ${t.message}")
             null
         }
-        if (intent != null) {
-            // 车机（Adayo/Salvator）裁掉了系统 VPN 授权对话框：
-            // prepare() 会返回一个空 Intent，启动后立刻 CANCELED，导致永远连不上。
-            // 空 Intent（无 component、无 action）一律视为「无对话框」，直接建 TUN。
-            val hasUi = intent.component != null || !intent.action.isNullOrBlank() ||
-                intent.resolveActivity(packageManager) != null
-            if (hasUi) {
+        when {
+            intent == null -> {
+                CrashLog.i("VPN 已授权，直接连接")
+                EtService.connect(this)
+                toast("VPN 已授权，正在连接")
+            }
+            intent.component != null || !intent.action.isNullOrBlank() ||
+                intent.resolveActivity(packageManager) != null -> {
+                // 有系统授权对话框，正常走弹窗
                 try {
                     startActivityForResult(intent, REQ_VPN)
                     return
                 } catch (t: Throwable) {
-                    CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），跳过对话框")
+                    CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），转入无对话框处理")
+                    connectWithoutDialog()
                 }
-            } else {
-                CrashLog.i("车机无 VPN 授权对话框，直接尝试建立 TUN")
+            }
+            else -> {
+                // 空 Intent：车机没有授权对话框
+                CrashLog.i("车机无 VPN 授权对话框，进入分级授权")
+                connectWithoutDialog()
             }
         }
-        EtService.connect(this)
-        toast("正在连接（车机免授权对话框模式）")
+    }
+
+    /** 无系统授权对话框时：有 root 自动 su 授权；没 root 弹引导页 */
+    private fun connectWithoutDialog() {
+        if (hasRoot()) {
+            val out = execShell("appops set com.easytier.car ACTIVATE_VPN allow", true)
+            CrashLog.i("自动 su 授权 VPN：$out")
+            EtService.connect(this)
+            toast("已自动授权 VPN，正在连接")
+        } else {
+            showVpnGuide()
+        }
+    }
+
+    /** 首次授权引导：没 root、没对话框时，告诉用户怎么一次性授权，避免死循环 */
+    private fun showVpnGuide() {
+        val ips = localIps()
+        val guide = TextView(this).apply {
+            text = buildString {
+                append("这台设备没有 VPN 授权弹窗，App 也没有 root，无法自动授权。\n")
+                append("请选一种方式授权一次（之后永久生效）：\n\n")
+                append("① 系统设置：设置 → 应用 → EasyTier → 特殊权限 → VPN 连接 → 允许\n\n")
+                append("② 用另一台安卓手机（无需电脑）：装 Termux 或 ADB 工具，依次执行下面两条命令\n\n")
+                append("③ 找设备安装/集成方开通 VPN 权限\n")
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTextColor(Color.parseColor("#26364C"))
+            setPadding(dp(4), dp(4), dp(4), dp(8))
+        }
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(4))
+            addView(guide, matchWrap())
+        }
+        if (ips.isNotEmpty()) {
+            for (ip in ips) {
+                val cmd = "adb connect $ip:5555"
+                inner.addView(btn(cmd) { copyText(cmd, "adb") }.apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                }, matchWrap().apply { topMargin = dp(4) })
+            }
+            inner.addView(btn("复制授权命令：appops set com.easytier.car ACTIVATE_VPN allow") {
+                copyText("appops set com.easytier.car ACTIVATE_VPN allow", "appops")
+            }.apply { setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f) }, matchWrap().apply { topMargin = dp(6) })
+        }
+        val content = ScrollView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(inner, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        lateinit var dlg: AlertDialog
+        val actions = row(
+            btn("我已授权，重试") { dlg.dismiss(); connect() },
+            btn("关闭") { dlg.dismiss() }
+        )
+        dlg = dialogFrame("VPN 授权引导", content, actions)
+        dlg.show()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -565,10 +631,11 @@ class MainActivity : Activity() {
             EtService.connect(this)
             toast("授权成功，正在连接")
         } else {
-            // 车机上空对话框返回 CANCELED 并不代表真被拒绝，仍尝试一次建 TUN；
-            // 真没权限时 EtService 会记录 SecurityException，这里给出可操作的指引。
+            // 用户在系统对话框点了拒绝/返回。仍尝试一次建 TUN（兼容个别 ROM 返回异常），
+            // 失败则由引导页兜底。
+            CrashLog.w("VPN 授权对话框未确认（resultCode=$resultCode），尝试直连")
             EtService.connect(this)
-            toast("未收到授权确认，已尝试直连；若失败请在系统设置允许 VPN，或执行 appops set com.easytier.car ACTIVATE_VPN allow")
+            toast("未收到授权确认，已尝试直连；连不上请点「调试授权」查看引导")
         }
         refresh()
     }
@@ -974,8 +1041,11 @@ class MainActivity : Activity() {
     private fun showDebugPanel() {
         val ips = localIps()
         val root = hasRoot()
+        val authorized = try { VpnService.prepare(this) == null } catch (_: Throwable) { false }
+        toast(if (authorized) "VPN 已授权" else "VPN 未授权，可在此授权")
         val result = TextView(this).apply {
-            text = "调试终端就绪。有 root：${if (root) "是（命令自动 su 执行）" else "否（请复制命令到电脑 adb 执行）"}"
+            text = "调试终端就绪。VPN：${if (authorized) "已授权" else "未授权"}；" +
+                "root：${if (root) "有（命令自动 su 执行）" else "无（请复制命令到电脑 adb 执行）"}"
             setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
             setTextColor(Color.parseColor("#D8E2EE"))
             setBackgroundColor(Color.parseColor("#1F2733"))

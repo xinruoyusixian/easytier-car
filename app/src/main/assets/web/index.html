@@ -47,6 +47,10 @@
   .top .ver{font-size:12px;color:var(--sub);background:#eef1f5;padding:3px 9px;border-radius:20px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:14px;
     padding:18px;margin-bottom:14px;box-shadow:var(--shadow)}
+  .cmd{display:flex;align-items:center;gap:8px;margin:6px 0}
+  .cmd code{flex:1;min-width:0;overflow-x:auto;white-space:nowrap;background:#eef1f5;
+    padding:8px 10px;border-radius:8px;font-size:12px;color:#1f2733}
+  .cmd .btn{flex:none;font-size:12px;padding:6px 12px}
   .status{display:flex;align-items:center;gap:14px}
   .dot{width:14px;height:14px;border-radius:50%;background:var(--off);flex:none;
     box-shadow:0 0 0 4px rgba(154,165,177,.15);transition:.3s}
@@ -149,6 +153,15 @@
       <button class="btn primary" onclick="openEditor()">编辑配置</button>
       <button class="btn" onclick="showLog()">查看日志</button>
     </div>
+  </div>
+
+  <div class="card full" id="vpnCard">
+    <h2>VPN 授权</h2>
+    <div class="hint" id="vpnAuthState" style="margin-bottom:8px">检测中…</div>
+    <div class="hint" style="margin-bottom:8px">车机没有 VPN 授权弹窗时，用手机/电脑连上 adb 执行一次下面的命令即可永久授权：</div>
+    <div class="cmd"><code id="cmdConnect">adb connect &lt;车机IP&gt;:5555</code><button class="btn" onclick="copyCmd('cmdConnect')">复制</button></div>
+    <div class="cmd"><code id="cmdAllow">adb shell appops set com.easytier.car ACTIVATE_VPN allow</code><button class="btn" onclick="copyCmd('cmdAllow')">复制</button></div>
+    <div class="hint" style="margin-top:8px">已授权则无需执行。App 有 root 时点「连接」会自动授权。</div>
   </div>
 
   <div class="card">
@@ -325,6 +338,17 @@
       if(d.local_ip)tip+='　·　局域网：http://'+d.local_ip+':9090/';
       if(d.http_ready===false)tip='⚠ '+(d.http_error||'HTTP 服务未监听');
       document.getElementById('accessTip').textContent=tip;
+      // VPN 授权卡片：已授权明确提示；未授权给出带本机IP的可复制命令
+      var authEl=document.getElementById('vpnAuthState');
+      var cmdConnect=document.getElementById('cmdConnect');
+      if(d.vpn_authorized===true){
+        authEl.textContent='✓ VPN 已授权，无需操作';
+        authEl.style.color='#2f855a';
+      }else{
+        authEl.textContent='✗ VPN 未授权，复制下面命令执行一次即可';
+        authEl.style.color='#c53030';
+      }
+      if(d.local_ip)cmdConnect.textContent='adb connect '+d.local_ip+':5555';
       var pl=document.getElementById('peerList');
       if(d.peer_list&&d.peer_list.length){
         pl.innerHTML=d.peer_list.map(function(p){
@@ -487,6 +511,21 @@
     if(!t||!t.value){toast('暂无内容');return;}
     t.style.position='static';t.style.opacity='1';t.select();
     try{document.execCommand('copy');toast('已复制');}catch(e){toast('复制失败，请手动选择');}
+  }
+  function copyCmd(id){
+    var el=document.getElementById(id);
+    var text=el?(el.textContent||''):'';
+    if(!text||text.indexOf('<')>=0){toast('请先连接车机读取IP');return;}
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(function(){toast('已复制：'+text);})
+        .catch(function(){fallbackCopy(text);});
+    }else fallbackCopy(text);
+  }
+  function fallbackCopy(text){
+    var ta=document.createElement('textarea');ta.value=text;
+    ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
+    ta.select();try{document.execCommand('copy');toast('已复制：'+text);}
+    catch(e){toast('复制失败，请手动选择');}document.body.removeChild(ta);
   }
 
   // ---- 日志：打开后每 3 秒静默刷新，手动刷新也走同一接口 ----

@@ -1124,6 +1124,15 @@ class EtService : Service() {
                 s.put("http_ready", httpReady)
                 s.put("http_error", httpError)
                 s.put("local_ip", getLocalIp())
+                // VPN 授权状态：null = 已授权；非 null = 需要授权。
+                // 供网页端展示"已授权/未授权"并给出可复制的授权命令。
+                val vpnAuthorized = try {
+                    VpnService.prepare(applicationContext) == null
+                } catch (t: Throwable) {
+                    CrashLog.w("查询 VPN 授权状态失败: ${t.message}")
+                    false
+                }
+                s.put("vpn_authorized", vpnAuthorized)
                 s.put("uptime_ms", if (startedAt > 0) System.currentTimeMillis() - startedAt else 0)
                 // 注意：这里不再调用 JNI collectNetworkInfos 做 DEBUG 输出。
                 // 车机上该调用很慢（每 5 秒刷新一次会把 HTTP 线程拖住），
