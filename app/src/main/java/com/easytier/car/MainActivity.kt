@@ -600,14 +600,18 @@ class MainActivity : Activity() {
 
         val c = resources.configuration
         val isCar = c.orientation == Configuration.ORIENTATION_LANDSCAPE && c.screenWidthDp >= 900
-        // 车机横屏：13 列均分铺满约 1160dp，一屏看全不横滑；窄屏：固定列宽靠横滑查看
-        val totalW = if (isCar) dp(1160) else dp(140 * keys.size)
-        val cellW = totalW / keys.size
+        // 车机/平板横屏：13 列按权重均分、铺满整个弹窗宽度（弹窗已放宽到可用区）；
+        // 窄屏：固定列宽，靠横向滑动查看
+        val cellW = dp(140)
         val rowH = if (isCar) dp(42) else dp(40)
 
         val table = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(
+                if (isCar) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         fun addTableRow(values: List<String>, header: Boolean, stripe: Boolean) {
             val r = LinearLayout(this@MainActivity).apply {
@@ -630,12 +634,18 @@ class MainActivity : Activity() {
                     maxLines = 2
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 }
-                r.addView(tv, LinearLayout.LayoutParams(cellW, rowH))
+                r.addView(
+                    tv,
+                    if (isCar) LinearLayout.LayoutParams(0, rowH, 1f)
+                    else LinearLayout.LayoutParams(cellW, rowH)
+                )
             }
             table.addView(
                 r,
                 LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, rowH
+                    if (isCar) LinearLayout.LayoutParams.MATCH_PARENT
+                    else LinearLayout.LayoutParams.WRAP_CONTENT,
+                    rowH
                 ).apply { topMargin = if (header) 0 else 1 }
             )
         }
@@ -648,7 +658,11 @@ class MainActivity : Activity() {
         // 车机宽屏不需要横滑；窄屏保留横向滚动
         val hScroll = android.widget.HorizontalScrollView(this).apply {
             setBackgroundColor(Color.WHITE)
-            addView(table, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            addView(
+                table,
+                if (isCar) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val hint = TextView(this).apply {
             text = if (isCar) "左右滑动查看全部列" else "← 左右滑动查看更多列 →"
@@ -689,7 +703,7 @@ class MainActivity : Activity() {
             .setTitle("路由信息 · ${list.length()} 条")
             .setView(box)
             .create()
-        styleDialog(dlg!!, carWidthDp = 1240)
+        styleDialog(dlg!!, carWidthDp = 2400)
         prepareDialogButtons(dlg!!) {}
         dlg!!.show()
     }
