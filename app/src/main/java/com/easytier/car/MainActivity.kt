@@ -703,7 +703,7 @@ class MainActivity : Activity() {
             .setTitle("路由信息 · ${list.length()} 条")
             .setView(box)
             .create()
-        styleDialog(dlg!!, carWidthDp = 2400)
+        styleDialog(dlg!!)
         prepareDialogButtons(dlg!!) {}
         dlg!!.show()
     }
@@ -763,7 +763,7 @@ class MainActivity : Activity() {
      *
      * 另：居中后弹窗会被系统状态栏/导航栏压住，用 insets 把内容整体内缩。
      */
-    private fun styleDialog(dlg: AlertDialog, carWidthDp: Int = 1080) {
+    private fun styleDialog(dlg: AlertDialog) {
         val window = dlg.window ?: return
         val lp = window.attributes
         val c = resources.configuration
@@ -772,27 +772,17 @@ class MainActivity : Activity() {
         val hDp = c.screenHeightDp
         val car = landscape && wDp >= 900
 
-        if (car) {
-            // ---- 车机横屏 ----
-            val safe = LEFT_SAFE_DP              // 左侧系统工具栏占位
-            val usable = wDp - safe
-            val w = minOf(dp(carWidthDp), usable - dp(24))
-            val h = minOf(dp(560), hDp - dp(48))
-            // Gravity.CENTER 下 lp.x 是相对屏幕中心的偏移，把中心推到可用区中心
-            val dx = (safe + usable / 2) - wDp / 2
-            lp.width = w
-            lp.height = h
-            lp.gravity = Gravity.CENTER
-            lp.x = dx
-            lp.y = 0
+        // 宽度统一为屏幕宽度的 90%
+        lp.width = dp((wDp * 0.9f).toInt())
+        lp.height = if (car) {
+            minOf(dp(560), hDp - dp(48))
         } else {
-            // ---- 手机 / 平板竖屏：同一套手机模式 ----
-            lp.width = (wDp * 0.94f).toInt()
-            lp.height = minOf((hDp * 0.82f).toInt(), dp(640))
-            lp.gravity = Gravity.CENTER
-            lp.x = 0
-            lp.y = 0
+            minOf((hDp * 0.82f).toInt(), dp(640))
         }
+        lp.gravity = Gravity.CENTER
+        // 车机横屏左侧有系统工具栏占位，把弹窗中心推到可用区中心，避免被遮挡
+        lp.x = if (car) LEFT_SAFE_DP / 2 else 0
+        lp.y = 0
         window.attributes = lp
 
         // 内容避开系统状态栏 / 导航栏，否则居中的弹窗会被压住
