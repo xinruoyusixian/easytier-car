@@ -275,6 +275,7 @@ class EtService : Service() {
 
     private fun doStop() {
         stopping = true
+        CrashLog.i("用户主动停止服务：断开 TUN / JNI 实例并关闭控制服务")
         // 先持久化用户意图，再拆 VPN / 实例，防止 onDestroy 或保活广播在这一瞬间把服务拉回来
         cfg.userStopped = true
         running = false
@@ -449,6 +450,9 @@ class EtService : Service() {
     }
 
     private fun stopVpn() {
+        // 不能只靠 stopService()：VpnService 被系统绑定，onDestroy() 不一定触发，
+        // TUN fd 就不会关闭，界面看着"停了"但 tun0/路由仍在。显式下发关闭动作。
+        EtVpnService.close(this)
         try {
             stopService(Intent(this, EtVpnService::class.java))
         } catch (t: Throwable) {

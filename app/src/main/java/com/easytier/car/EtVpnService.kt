@@ -4,10 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import com.easytier.jni.EasyTierJNI
 import kotlin.concurrent.thread
 
@@ -18,15 +21,46 @@ class EtVpnService : VpnService() {
         const val EXTRA_IPV4 = "ipv4_address"
         const val EXTRA_CIDRS = "proxy_cidrs"
         const val EXTRA_INSTANCE = "instance_name"
+        private const val ACTION_CLOSE = "et_vpn_close"
         private const val CHANNEL_ID = "easytier_car_vpn"
         private const val NOTIFY_ID = 2001
+
+        /**
+         * VpnService 会被系统 Vpn 组件绑定，单纯 stopService() 不会触发 onDestroy()，
+         * TUN 因此留着不关。必须显式发一个动作给 onStartCommand，在其中关闭 fd。
+         */
+        fun close(ctx: Context) {
+            try {
+                val i = Intent(ctx, EtVpnService::class.java).setAction(ACTION_CLOSE)
+                ctx.startService(i)
+            } catch (t: Throwable) {
+                Log.w(TAG, "下发 VPN 关闭指令失败: ${t.message}")
+            }
+        }
     }
 
     private var vpnInterface: ParcelFileDescriptor? = null
     private var running = false
 
+    /** 防止"正在 establish 时被要求关闭"的竞态：关闭请求后即使 TUN 刚建好也要立刻撤销 */
+    @Volatile
+    private var closeRequested = false
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         CrashLog.install(this)
+        if (intent?.action == ACTION_CLOSE) {
+            CrashLog.i("VPN 收到显式关闭指令，立即关闭 TUN")
+            closeVpn()
+            try {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            } catch (t: Throwable) {
+                CrashLog.w("VPN 移除前台通知失败: ${t.message}")
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // 新建 TUN：重置上一轮的关闭标记
+        closeRequested = false
         val ipv4 = intent?.getStringExtra(EXTRA_IPV4)
         val cidrs = intent?.getStringArrayListExtra(EXTRA_CIDRS) ?: arrayListOf()
         val inst = intent?.getStringExtra(EXTRA_INSTANCE) ?: ConfigStore.INSTANCE_NAME
@@ -130,6 +164,12 @@ class EtVpnService : VpnService() {
         }
         val fd = vpnInterface!!.fd
         CrashLog.i("VPN TUN 建立成功 fd=$fd ip=$ipv4")
+        if (closeRequested) {
+            CrashLog.w("TUN 建立期间收到关闭指令，立刻撤销 fd=$fd")
+            vpnInterface?.close()
+            vpnInterface = null
+            return
+        }
 
         // 关键：setTunFd 是 JNI 调用，native panic 会 abort 进程，打点便于定位
         CrashLog.i("VPN setTunFd 调用前 inst=$inst fd=$fd")
@@ -154,6 +194,7 @@ class EtVpnService : VpnService() {
     }
 
     private fun closeVpn() {
+        closeRequested = true
         running = false
         try {
             vpnInterface?.close()
