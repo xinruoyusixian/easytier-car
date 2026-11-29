@@ -59,6 +59,153 @@ class EtService : Service() {
             else ctx.startService(i)
         }
 
+        /**
+         * 路由表：字段与 easytier-cli `route list` 一致，从 collectNetworkInfos 的原始 JSON 解析。
+         * 返回 JSONArray，每行一个对象，key 见 MainActivity.showRoutes() 的 keys。
+         */
+        fun routeTable(): JSONArray {
+            val out = JSONArray()
+            val svc = instance ?: return out
+            val raw = try {
+                EasyTierJNI.collectNetworkInfos(16)
+            } catch (_: Throwable) {
+                null
+            }
+            if (raw.isNullOrBlank()) return out
+            try {
+                val root = JSONObject(raw)
+                val map = root.optJSONObject("map") ?: return out
+                val names = map.keys()
+                if (!names.hasNext()) return out
+                val inst = map.optJSONObject(names.next()) ?: return out
+
+                // route(peer_id -> route) 与 peer(peer_id -> latency ms)，供下一跳查表
+                val routeById = HashMap<Long, JSONObject>()
+                val latById = HashMap<Long, Int>()
+                val pairs = inst.optJSONArray("peer_route_pairs") ?: inst.optJSONArray("peerRoutePairs")
+                if (pairs != null) {
+                    for (i in 0 until pairs.length()) {
+                        val pair = pairs.optJSONObject(i) ?: continue
+                        val r = pair.optJSONObject("route") ?: pair.optJSONObject("peerRoute") ?: continue
+                        val pid = jLong(r.opt("peer_id") ?: r.opt("peerId"))
+                        routeById[pid] = r
+                        val lat = latMs(pair.optJSONObject("peer"))
+                        if (lat >= 0) latById[pid] = lat
+                    }
+                }
+
+                fun ipv4Of(r: JSONObject?): String = if (r == null) "" else inetIp(
+                    r.optJSONObject("ipv4_addr") ?: r.optJSONObject("ipv4Addr")
+                )
+                fun hostOf(r: JSONObject?): String = r?.optString("hostname").takeUnless { it.isNullOrBlank() }
+                    ?: "unknown"
+
+                // 本机一行（与 CLI 一致：Local / 延迟 0 / 路径长度 0）
+                val my = inst.optJSONObject("my_node_info") ?: inst.optJSONObject("myNodeInfo")
+                val selfIp = my?.let {
+                    inetIp(it.optJSONObject("virtual_ipv4") ?: it.optJSONObject("virtualIpv4"))
+                }
+                if (my != null) {
+                    val row = JSONObject()
+                    row.put("ipv4", selfIp ?: "")
+                    row.put("hostname", my.optString("hostname").ifBlank { "Local" })
+                    row.put("proxy_cidrs", (my.optJSONArray("proxy_cidrs") ?: my.optJSONArray("proxyCidrs"))?.joinStr(", ") ?: "")
+                    row.put("next_hop_ipv4", "-")
+                    row.put("next_hop_hostname", "Local")
+                    row.put("next_hop_lat", "0")
+                    row.put("path_len", "0")
+                    row.put("path_latency", "0")
+                    row.put("next_hop_ipv4_lat_first", "-")
+                    row.put("next_hop_hostname_lat_first", "Local")
+                    row.put("path_len_lat_first", "0")
+                    row.put("path_latency_lat_first", "0")
+                    row.put("version", my.optString("version"))
+                    out.put(row)
+                }
+
+                val routes = inst.optJSONArray("routes")
+                if (routes != null) {
+                    for (i in 0 until routes.length()) {
+                        val r = routes.optJSONObject(i) ?: continue
+                        val pid = jLong(r.opt("peer_id") ?: r.opt("peerId"))
+                        val row = JSONObject()
+                        row.put("ipv4", ipv4Of(r))
+                        row.put("hostname", hostOf(r))
+                        row.put(
+                            "proxy_cidrs",
+                            (r.optJSONArray("proxy_cidrs") ?: r.optJSONArray("proxyCidrs"))?.joinStr(", ") ?: ""
+                        )
+                        val cost = jLong(r.opt("cost")).toInt()
+                        val nextPid = jLong(r.opt("next_hop_peer_id") ?: r.opt("nextHopPeerId"))
+                        val next = routeById[nextPid]
+                        row.put("next_hop_ipv4", if (cost == 1) "DIRECT" else ipv4Of(next))
+                        row.put("next_hop_hostname", if (cost == 1) "DIRECT" else hostOf(next))
+                        row.put("next_hop_lat", (latById[nextPid] ?: 0).toString())
+                        row.put("path_len", cost.toString())
+                        row.put("path_latency", jLong(r.opt("path_latency") ?: r.opt("pathLatency")).toString())
+
+                        val costLat = jLong(r.opt("cost_latency_first") ?: r.opt("costLatencyFirst")).toInt()
+                        val nextPidLat = jLong(
+                            r.opt("next_hop_peer_id_latency_first") ?: r.opt("nextHopPeerIdLatencyFirst")
+                        )
+                        val nextLat = routeById[nextPidLat]
+                        row.put(
+                            "next_hop_ipv4_lat_first",
+                            if (costLat == 1) "DIRECT" else ipv4Of(nextLat)
+                        )
+                        row.put(
+                            "next_hop_hostname_lat_first",
+                            if (costLat == 1) "DIRECT" else hostOf(nextLat)
+                        )
+                        row.put("path_len_lat_first", costLat.toString())
+                        row.put(
+                            "path_latency_lat_first",
+                            jLong(
+                                r.opt("path_latency_latency_first") ?: r.opt("pathLatencyLatencyFirst")
+                            ).toString()
+                        )
+                        row.put("version", r.optString("version").ifBlank { "unknown" })
+                        out.put(row)
+                    }
+                }
+            } catch (t: Throwable) {
+                CrashLog.w("解析路由表失败: ${t.message}")
+            }
+            return out
+        }
+
+        private fun JSONArray.joinStr(sep: String): String {
+            val parts = ArrayList<String>()
+            for (i in 0 until length()) parts.add(optString(i))
+            return parts.joinToString(sep)
+        }
+
+        // 以下三个为 companion 内的解析副本（成员方法在同伴对象里不可见）
+        private fun jLong(v: Any?): Long = when (v) {
+            is Number -> v.toLong()
+            is String -> v.toLongOrNull() ?: 0L
+            else -> 0L
+        }
+
+        private fun inetIp(o: JSONObject?): String {
+            if (o == null) return ""
+            val addrObj = o.optJSONObject("address") ?: o
+            val num = jLong(addrObj.opt("addr") ?: addrObj.opt("address"))
+            if (num == 0L) return ""
+            return "${(num shr 24) and 0xFF}.${(num shr 16) and 0xFF}.${(num shr 8) and 0xFF}.${num and 0xFF}"
+        }
+
+        private fun latMs(peer: JSONObject?): Int {
+            val conns = peer?.optJSONArray("conns") ?: return -1
+            var min = Long.MAX_VALUE
+            for (i in 0 until conns.length()) {
+                val stats = conns.optJSONObject(i)?.optJSONObject("stats") ?: continue
+                val us = jLong(stats.opt("latency_us") ?: stats.opt("latencyUs"))
+                if (us in 1 until min) min = us
+            }
+            return if (min == Long.MAX_VALUE) -1 else (min / 1000).toInt()
+        }
+
         /** 自动拉起（Activity 重建 / 保活广播 / 开机）：用户主动停止过就一律不再拉起 */
         fun start(ctx: Context) {
             if (ConfigStore(ctx).userStopped) {

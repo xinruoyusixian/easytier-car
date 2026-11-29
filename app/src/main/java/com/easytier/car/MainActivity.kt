@@ -27,6 +27,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.HashSet
@@ -182,7 +183,7 @@ class MainActivity : Activity() {
         val opCard = card("操作").apply {
             addView(row(
                 btn("连接") { connect() },
-                btn("断开") { EtService.disconnect(this@MainActivity); toast("已断开组网") }
+                btn("停止服务") { stopServiceByUser() }
             ), matchWrap())
             addView(row(
                 btn("重启连接") { EtService.restart(this@MainActivity); toast("正在重启连接") },
@@ -194,11 +195,7 @@ class MainActivity : Activity() {
             ), matchWrap().apply { topMargin = dp(8) })
             addView(row(
                 btn("查看日志") { showLogs() },
-                btn("停止服务") {
-                    EtService.stop(this@MainActivity)
-                    toast("服务已停止，自动保活不再连接；点「连接」恢复")
-                    handler.postDelayed({ refresh() }, 800)
-                }
+                btn("路由信息") { showRoutes() }
             ), matchWrap().apply { topMargin = dp(8) })
         }
 
@@ -566,6 +563,137 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
+    /** 用户主动停止：与"断开"合并，一并停掉 VPN/实例/控制服务 */
+    private fun stopServiceByUser() {
+        EtService.stop(this@MainActivity)
+        toast("服务已停止，自动保活不再连接；点「连接」恢复")
+        handler.postDelayed({ refresh() }, 800)
+    }
+
+    /**
+     * 路由信息表：字段与 easytier-cli `route list` 一致，数据来自 collectNetworkInfos 的
+     * routes[] + peer_route_pairs[]，无需额外 RPC。
+     * 宽屏（车机横屏）：一张表全列展示；窄屏：横向滚动表格。
+     */
+    private fun showRoutes() {
+        val list = try {
+            EtService.routeTable()
+        } catch (t: Throwable) {
+            CrashLog.w("读取路由表失败: ${t.message}")
+            JSONArray()
+        }
+        if (list.length() == 0) {
+            toast("暂无路由信息，请先连接组网")
+            return
+        }
+
+        val headers = arrayOf(
+            "IPv4地址", "主机名", "代理网段", "下一跳IPv4", "下一跳主机名", "下一跳延迟",
+            "路径长度", "路径延迟", "下一跳IPv4(延迟优先)", "下一跳主机名(延迟优先)",
+            "路径长度(延迟优先)", "路径延迟(延迟优先)", "版本"
+        )
+        val keys = arrayOf(
+            "ipv4", "hostname", "proxy_cidrs", "next_hop_ipv4", "next_hop_hostname", "next_hop_lat",
+            "path_len", "path_latency", "next_hop_ipv4_lat_first", "next_hop_hostname_lat_first",
+            "path_len_lat_first", "path_latency_lat_first", "version"
+        )
+
+        val c = resources.configuration
+        val isCar = c.orientation == Configuration.ORIENTATION_LANDSCAPE && c.screenWidthDp >= 900
+        // 车机横屏：13 列均分铺满约 1160dp，一屏看全不横滑；窄屏：固定列宽靠横滑查看
+        val totalW = if (isCar) dp(1160) else dp(140 * keys.size)
+        val cellW = totalW / keys.size
+        val rowH = if (isCar) dp(42) else dp(40)
+
+        val table = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.WHITE)
+        }
+        fun addTableRow(values: List<String>, header: Boolean, stripe: Boolean) {
+            val r = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                val bg = when {
+                    header -> "#DDEFE4"
+                    stripe -> "#F7FAFC"
+                    else -> "#FFFFFF"
+                }
+                setBackgroundColor(Color.parseColor(bg))
+            }
+            values.forEach { v ->
+                val tv = TextView(this@MainActivity).apply {
+                    text = v.ifBlank { "—" }
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isCar) 12f else 11.5f)
+                    setTextColor(Color.parseColor(if (header) "#173E32" else "#26364C"))
+                    if (header) typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    setPadding(dp(6), 0, dp(6), 0)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                r.addView(tv, LinearLayout.LayoutParams(cellW, rowH))
+            }
+            table.addView(
+                r,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, rowH
+                ).apply { topMargin = if (header) 0 else 1 }
+            )
+        }
+        addTableRow(headers.toList(), true, false)
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            addTableRow(keys.map { k -> o.optString(k, "") }, false, i % 2 == 1)
+        }
+
+        // 车机宽屏不需要横滑；窄屏保留横向滚动
+        val hScroll = android.widget.HorizontalScrollView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(table, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val hint = TextView(this).apply {
+            text = if (isCar) "左右滑动查看全部列" else "← 左右滑动查看更多列 →"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#718096"))
+            setPadding(dp(12), dp(6), dp(12), dp(2))
+            visibility = if (isCar) View.GONE else View.VISIBLE
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(hint, matchWrap())
+                    addView(hScroll, matchWrap())
+                },
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        var dlg: AlertDialog? = null
+        val actions = row(
+            btn("刷新") {
+                val fresh = try { EtService.routeTable() } catch (_: Throwable) { JSONArray() }
+                toast(if (fresh.length() > 0) "已刷新：${fresh.length()} 条路由" else "暂无路由信息")
+                // 重新打开以保证表格更新
+                dlg?.dismiss()
+                showRoutes()
+            },
+            btn("关闭") { dlg?.dismiss() }
+        ).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
+        box.addView(actions, matchWrap())
+
+        dlg = AlertDialog.Builder(this)
+            .setTitle("路由信息 · ${list.length()} 条")
+            .setView(box)
+            .create()
+        styleDialog(dlg!!, carWidthDp = 1240)
+        prepareDialogButtons(dlg!!) {}
+        dlg!!.show()
+    }
+
     private fun showLogs() {
         val text = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
@@ -621,7 +749,7 @@ class MainActivity : Activity() {
      *
      * 另：居中后弹窗会被系统状态栏/导航栏压住，用 insets 把内容整体内缩。
      */
-    private fun styleDialog(dlg: AlertDialog) {
+    private fun styleDialog(dlg: AlertDialog, carWidthDp: Int = 1080) {
         val window = dlg.window ?: return
         val lp = window.attributes
         val c = resources.configuration
@@ -634,7 +762,7 @@ class MainActivity : Activity() {
             // ---- 车机横屏 ----
             val safe = LEFT_SAFE_DP              // 左侧系统工具栏占位
             val usable = wDp - safe
-            val w = minOf(dp(1080), usable - dp(32))
+            val w = minOf(dp(carWidthDp), usable - dp(24))
             val h = minOf(dp(560), hDp - dp(48))
             // Gravity.CENTER 下 lp.x 是相对屏幕中心的偏移，把中心推到可用区中心
             val dx = (safe + usable / 2) - wDp / 2
