@@ -248,7 +248,7 @@ class MainActivity : Activity() {
                 btn("停止服务") { stopServiceByUser() }
             ), matchWrap())
             addView(row(
-                btn("调试授权") { showDebugPanel() },
+                btn("调试授权") { showVpnAuth() },
                 btn("刷新") { refresh(); toast("已刷新") }
             ), matchWrap().apply { topMargin = dp(8) })
             addView(row(
@@ -526,16 +526,23 @@ class MainActivity : Activity() {
     // ---------- 操作 ----------
 
     /**
-     * 连接分级授权（面向"新用户没电脑、车机没对话框"的死循环）：
-     *  1. prepare() 返回 null → 已授权，直接建 TUN
-     *  2. 返回有效 Intent（有授权框）→ 弹系统对话框，走 onActivityResult
-     *  3. 返回空 Intent（车机裁了对话框）→ 有 root 就自动 su 授权再连；没 root 弹引导页
+     * 连接。授权逻辑尽量无感：
+     *  - 有 su：连接时静默执行一次 appops allow（幂等），不弹提示、不打扰用户
+     *  - prepare() 返回 null（已授权）→ 直接建 TUN
+     *  - 有系统授权框 → 走 onActivityResult
+     *  - 无框且无 su → 弹分步引导页，列出所有网卡 IP 让用户自助授权
      */
     private fun connect() {
         if (!cfg.isConfigured) {
             toast("请先填写标准配置")
             showConfigEditor()
             return
+        }
+        // 有 root 就静默授权一次（appops allow 幂等，重复执行无害），
+        // 这样车机没授权对话框也不会卡住，用户完全无感。
+        if (hasRoot()) {
+            val out = execShell("appops set com.easytier.car ACTIVATE_VPN allow", true)
+            CrashLog.i("连接前静默 su 授权 VPN：$out")
         }
         val intent = try {
             VpnService.prepare(this)
@@ -556,61 +563,71 @@ class MainActivity : Activity() {
                     startActivityForResult(intent, REQ_VPN)
                     return
                 } catch (t: Throwable) {
-                    CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），转入无对话框处理")
-                    connectWithoutDialog()
+                    CrashLog.w("VPN 授权界面不可用（${t.javaClass.simpleName}），转入引导页")
+                    showVpnGuide()
                 }
             }
             else -> {
-                // 空 Intent：车机没有授权对话框
-                CrashLog.i("车机无 VPN 授权对话框，进入分级授权")
-                connectWithoutDialog()
+                // 空 Intent：车机没有授权对话框，且无 su 可静默授权
+                CrashLog.i("车机无 VPN 授权对话框且无 su，弹出授权引导")
+                showVpnGuide()
             }
         }
     }
 
-    /** 无系统授权对话框时：有 root 自动 su 授权；没 root 弹引导页 */
-    private fun connectWithoutDialog() {
-        if (hasRoot()) {
-            val out = execShell("appops set com.easytier.car ACTIVATE_VPN allow", true)
-            CrashLog.i("自动 su 授权 VPN：$out")
-            EtService.connect(this)
-            toast("已自动授权 VPN，正在连接")
-        } else {
-            showVpnGuide()
+    /**
+     * 「调试授权」按钮：逻辑很简单。
+     *  - 已授权 → toast「VPN 已授权」，不弹窗
+     *  - 未授权 → 弹分步引导页，列出所有网卡 IP 方便用户逐个尝试
+     */
+    private fun showVpnAuth() {
+        val authorized = try { VpnService.prepare(this) == null } catch (_: Throwable) { false }
+        if (authorized) {
+            toast("VPN 已授权")
+            return
         }
+        showVpnGuide()
     }
 
-    /** 首次授权引导：没 root、没对话框时，告诉用户怎么一次性授权，避免死循环 */
+    /** 未授权时的分步引导：多网卡全部列出，命令一键复制 */
     private fun showVpnGuide() {
         val ips = localIps()
-        val guide = TextView(this).apply {
-            text = buildString {
-                append("这台设备没有 VPN 授权弹窗，App 也没有 root，无法自动授权。\n")
-                append("请选一种方式授权一次（之后永久生效）：\n\n")
-                append("① 系统设置：设置 → 应用 → EasyTier → 特殊权限 → VPN 连接 → 允许\n\n")
-                append("② 用另一台安卓手机（无需电脑）：装 Termux 或 ADB 工具，依次执行下面两条命令\n\n")
-                append("③ 找设备安装/集成方开通 VPN 权限\n")
-            }
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
-            setTextColor(Color.parseColor("#26364C"))
-            setPadding(dp(4), dp(4), dp(4), dp(8))
-        }
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(4))
-            addView(guide, matchWrap())
+            setPadding(dp(12), dp(10), dp(12), dp(6))
         }
-        if (ips.isNotEmpty()) {
+        fun step(text: String) {
+            inner.addView(TextView(this).apply {
+                this.text = text
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                setTextColor(Color.parseColor("#26364C"))
+                setPadding(0, dp(9), 0, dp(2))
+            }, matchWrap())
+        }
+        step("本机没有 VPN 授权弹窗、也无法取得 root，需借另一台手机/电脑 adb 授权一次（永久生效）：")
+        step("第 1 步：在 adb 工具里依次尝试下面地址连接本机（多网卡哪个通用哪个），点一下即复制：")
+        if (ips.isEmpty()) {
+            inner.addView(TextView(this).apply {
+                text = "　未识别到本机 IP，请确认 WiFi/以太网已连接"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+                setTextColor(Color.parseColor("#8A97A8"))
+            }, matchWrap())
+        } else {
             for (ip in ips) {
                 val cmd = "adb connect $ip:5555"
                 inner.addView(btn(cmd) { copyText(cmd, "adb") }.apply {
                     setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-                }, matchWrap().apply { topMargin = dp(4) })
+                }, matchWrap().apply { topMargin = dp(3) })
             }
-            inner.addView(btn("复制授权命令：appops set com.easytier.car ACTIVATE_VPN allow") {
-                copyText("appops set com.easytier.car ACTIVATE_VPN allow", "appops")
-            }.apply { setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f) }, matchWrap().apply { topMargin = dp(6) })
         }
+        step("第 2 步：连接成功后执行授权命令（点一下复制）：")
+        val authCmd = "adb shell appops set com.easytier.car ACTIVATE_VPN allow"
+        inner.addView(btn(authCmd) { copyText(authCmd, "授权命令") }.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+        }, matchWrap().apply { topMargin = dp(3) })
+        step("第 3 步：回到本页点「我已授权，重试」。")
+        step("若系统有该开关，也可到 设置 → 应用 → EasyTier → 特殊权限 → VPN 连接 → 允许。")
+
         val content = ScrollView(this).apply {
             setBackgroundColor(Color.WHITE)
             addView(inner, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -1037,122 +1054,6 @@ class MainActivity : Activity() {
             toast("复制失败：${t.message}")
         }
     }
-
-    private fun showDebugPanel() {
-        val ips = localIps()
-        val root = hasRoot()
-        val authorized = try { VpnService.prepare(this) == null } catch (_: Throwable) { false }
-        toast(if (authorized) "VPN 已授权" else "VPN 未授权，可在此授权")
-        val result = TextView(this).apply {
-            text = "调试终端就绪。VPN：${if (authorized) "已授权" else "未授权"}；" +
-                "root：${if (root) "有（命令自动 su 执行）" else "无（请复制命令到电脑 adb 执行）"}"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-            setTextColor(Color.parseColor("#D8E2EE"))
-            setBackgroundColor(Color.parseColor("#1F2733"))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            setTextIsSelectable(true)
-        }
-        fun runCmd(cmd: String) {
-            result.text = "$ $cmd\n执行中…"
-            Thread {
-                val out = execShell(cmd, root)
-                runOnUiThread { result.text = "$ $cmd\n$out" }
-            }.start()
-        }
-
-        val inner = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(8))
-        }
-        // 自动识别的 IP：点一下复制 adb connect 命令
-        inner.addView(TextView(this).apply {
-            text = if (ips.isEmpty()) "未识别到本机 IP" else "本机 IP（点击复制 adb connect 命令）："
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-            setTextColor(Color.parseColor("#718096"))
-        }, matchWrap())
-        if (ips.isEmpty()) {
-            inner.addView(TextView(this).apply {
-                text = "请确认 WiFi/以太网已连接"
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-                setTextColor(Color.parseColor("#8A97A8"))
-            }, matchWrap())
-        } else {
-            for (ip in ips) {
-                inner.addView(btn("adb connect $ip:5555") {
-                    copyText("adb connect $ip:5555", "adb")
-                }.apply { setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f) }, matchWrap().apply { topMargin = dp(4) })
-            }
-        }
-
-        inner.addView(TextView(this).apply {
-            text = "─ 预制命令（点「执行」运行，「复制」到电脑 adb）─"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-            setTextColor(Color.parseColor("#718096"))
-            setPadding(0, dp(10), 0, dp(4))
-        }, matchWrap())
-        val presets = listOf(
-            "允许 VPN 授权" to "appops set com.easytier.car ACTIVATE_VPN allow",
-            "查看 VPN 授权" to "appops get com.easytier.car ACTIVATE_VPN",
-            "查看 adb 端口" to "getprop service.adb.tcp.port",
-            "开启无线 adb(5555)" to "setprop service.adb.tcp.port 5555; stop adbd; start adbd",
-            "EasyTier 进程" to "ps -A | grep -i easytier",
-            "TUN 虚拟 IP" to "ip addr | grep -A3 tun0"
-        )
-        for ((label, cmd) in presets) {
-            inner.addView(row(
-                btn(label) { runCmd(cmd) },
-                btn("复制") { copyText(cmd, label) }
-            ).apply {
-                setPadding(0, dp(2), 0, 0)
-                getChildAt(0).layoutParams = LinearLayout.LayoutParams(0, dp(42), 2f)
-                getChildAt(1).layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
-            }, matchWrap())
-        }
-
-        inner.addView(TextView(this).apply {
-            text = "─ 自定义命令 ─"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-            setTextColor(Color.parseColor("#718096"))
-            setPadding(0, dp(10), 0, dp(4))
-        }, matchWrap())
-        val cmdInput = EditText(this).apply {
-            hint = "例如：appops get com.easytier.car ACTIVATE_VPN"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
-            setTextColor(Color.parseColor("#1B2B3A"))
-            setBackgroundColor(Color.WHITE)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            isSingleLine = true
-        }
-        inner.addView(cmdInput, matchWrap())
-        inner.addView(row(
-            btn("执行") {
-                val c = cmdInput.text.toString().trim()
-                if (c.isEmpty()) toast("请输入命令") else runCmd(c)
-            },
-            btn("复制") {
-                val c = cmdInput.text.toString().trim()
-                if (c.isEmpty()) toast("请输入命令") else copyText(c, "cmd")
-            }
-        ).apply { setPadding(0, dp(6), 0, 0) }, matchWrap())
-
-        inner.addView(TextView(this).apply {
-            text = "─ 执行结果 ─"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
-            setTextColor(Color.parseColor("#718096"))
-            setPadding(0, dp(10), 0, dp(4))
-        }, matchWrap())
-        inner.addView(result, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(180)).apply { topMargin = dp(2) })
-
-        val content = ScrollView(this).apply {
-            setBackgroundColor(Color.WHITE)
-            addView(inner, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        val actions = row(btn("关闭") { debugDlg?.dismiss() })
-        debugDlg = dialogFrame("调试工具", content, actions)
-        debugDlg!!.show()
-    }
-
-    private var debugDlg: AlertDialog? = null
 
     private fun openConsole() {
         try {
