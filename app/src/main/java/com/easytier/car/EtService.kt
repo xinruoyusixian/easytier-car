@@ -162,6 +162,12 @@ class EtService : Service() {
     private var callbackSilenceUntil = 0L
     private var lastReconnectAt = 0L
     private var unhealthyCount = 0
+    /** 实例启动时间：组网握手要几秒，这段时间内不做健康检查，避免误判后反复重连 */
+    private var instanceStartedAt = 0L
+    /** 串行化重启：monitor 线程与网络回调线程可能同时要求重连 */
+    private val restartLock = Any()
+    @Volatile
+    private var restarting = false
 
     override fun onCreate() {
         super.onCreate()
@@ -240,6 +246,7 @@ class EtService : Service() {
         if (running) return
         stopping = false
         startedAt = System.currentTimeMillis()
+        instanceStartedAt = startedAt
         acquireWakeLock()
         startMonitor()
         running = true
@@ -308,17 +315,69 @@ class EtService : Service() {
         lastError = null
     }
 
-    private fun restartEasyTier() {
+    /**
+     * 重启实例。要点：
+     *  - 串行化，多个触发源同时来时只重启一次；
+     *  - JNI stopAllInstances 是异步的，必须等旧实例真的消失再启动，
+     *    否则 runNetworkInstance 报 "instance name xxx already exists"，实例起不来又被判不健康。
+     */
+    private fun restartEasyTier(reason: String = "手动") {
+        synchronized(restartLock) {
+            if (restarting || stopping || cfg.userStopped) return
+            restarting = true
+        }
         thread(name = "et-restart") {
             try {
-                EasyTierJNI.stopAllInstances()
-            } catch (t: Throwable) {
-                Log.w(TAG, "stopAll 异常", t)
+                CrashLog.i("重启 EasyTier（$reason）：停止旧实例")
+                try {
+                    EasyTierJNI.stopAllInstances()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "stopAll 异常", t)
+                }
+                // 轮询等实例真的停掉，最多 4 秒
+                val deadline = System.currentTimeMillis() + 4000
+                var name: String? = null
+                while (System.currentTimeMillis() < deadline) {
+                    name = try {
+                        val s = EasyTierJNI.listInstances(8)
+                        if (s.isNullOrBlank()) null
+                        else JSONObject(s).keys().let { k -> if (k.hasNext()) k.next() else null }
+                    } catch (t: Throwable) {
+                        null
+                    }
+                    if (name == null) break
+                    try {
+                        Thread.sleep(200)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                }
+                if (name != null) CrashLog.w("旧实例 $name 4 秒内未停止，仍尝试启动")
+                stopVpn()
+                lastIpv4 = null
+                lastCidrs = emptyList()
+                // 重启后重新给一段健康检查宽限期
+                instanceStartedAt = System.currentTimeMillis()
+                startEasyTierInstance()
+            } finally {
+                synchronized(restartLock) {
+                    restarting = false
+                }
             }
-            stopVpn()
-            lastIpv4 = null
-            lastCidrs = emptyList()
-            startEasyTierInstance()
+        }
+    }
+
+    /** JNI 里是否还有实例在跑（启动前查一次，避免重复 runNetworkInstance 报 already exists） */
+    private fun anyInstanceAlive(): Boolean {
+        return try {
+            val s = EasyTierJNI.listInstances(8) ?: return false
+            if (s.isBlank()) return false
+            val keys = JSONObject(s).keys()
+            val alive = keys.hasNext()
+            if (alive) CrashLog.i("JNI 已有实例在跑，跳过重复启动")
+            alive
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -341,6 +400,11 @@ class EtService : Service() {
             lastError = cfg.configHint.ifBlank { "配置为空" }
             return false
         }
+        if (anyInstanceAlive()) {
+            lastError = null
+            instanceStartedAt = System.currentTimeMillis()
+            return true
+        }
         try {
             // parseConfig 校验一次；失败时 JNI 会抛异常，这里统一转成状态提示
             CrashLog.i("JNI parseConfig 调用前")
@@ -354,6 +418,7 @@ class EtService : Service() {
             val r = EasyTierJNI.runNetworkInstance(toml)
             lastError = if (r == 0) null else EasyTierJNI.getLastError()
             CrashLog.i("runNetworkInstance => $r, err=$lastError")
+            if (r == 0) instanceStartedAt = System.currentTimeMillis()
             return r == 0
         } catch (t: Throwable) {
             lastError = t.message ?: "启动实例异常"
@@ -397,24 +462,25 @@ class EtService : Service() {
                         startVpn(ip, cidrs)
                     }
 
-                    // 健康判定：实例在跑 + 拿到虚拟 IP + TUN 已交给 JNI。
-                    //  vehicle 网络偶发掉线时 EasyTier 实例可能仍在但 TUN 状态失效，这里兜底重启。
-                    val healthy = st.optBoolean("running", false) && ip != null && lastIpv4 != null
-                    if (healthy) {
+                    // 健康判定：只看实例在跑且拿到虚拟 IP。
+                    // 关键：实例刚启动时 JNI 状态要几秒才同步出来，急于判不健康会反复重启，
+                    // 而且 stopAllInstances 是异步的，没停干净就再启动会报 "already exists"，越重启越糟。
+                    val runningNow = st.optBoolean("running", false)
+                    val now = System.currentTimeMillis()
+                    val inGrace = now - instanceStartedAt < 15000L
+                    if (runningNow && ip != null) {
                         unhealthyCount = 0
-                    } else if (cfg.autoConnect && cfg.isConfigured && !cfg.userStopped) {
-                        val now = System.currentTimeMillis()
+                    } else if (cfg.autoConnect && cfg.isConfigured && !cfg.userStopped && !inGrace) {
                         unhealthyCount++
-                        if (unhealthyCount >= 3 && now - lastReconnectAt > 15000) {
+                        if (unhealthyCount >= 4 && now - lastReconnectAt > 20000L && !restarting) {
                             val why = when {
-                                !st.optBoolean("running", false) -> "实例未运行"
-                                ip == null -> "未获取虚拟 IP"
-                                else -> "TUN 未建立"
+                                !runningNow -> "实例未运行"
+                                else -> "未获取虚拟 IP"
                             }
                             lastReconnectAt = now
                             unhealthyCount = 0
                             CrashLog.w("健康检查失败（$why），自动重连")
-                            restartEasyTier()
+                            restartEasyTier("健康检查")
                         }
                     }
                     if (!st.optBoolean("running", false)) {
@@ -1016,10 +1082,14 @@ class EtService : Service() {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                if (isVpnNetwork(network)) return
                 scheduleReconnect("网络恢复")
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                // 我们自己建立的 VPN 也会带 INTERNET 能力并触发默认网络回调，
+                // 不排除的话：连接成功 → 回调 → 重连 → 再回调，无限循环。
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
                 if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     scheduleReconnect("网络能力变化")
                 }
@@ -1036,15 +1106,36 @@ class EtService : Service() {
         }
     }
 
+    /** 判断回调的网络是不是 VPN 自身（含我们刚建立的 TUN） */
+    private fun isVpnNetwork(network: Network): Boolean {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun scheduleReconnect(reason: String) {
         if (cfg.userStopped || !cfg.autoConnect || !cfg.isConfigured) return
         val now = System.currentTimeMillis()
-        if (now < callbackSilenceUntil || now - lastReconnectAt < 5000) return
+        if (now < callbackSilenceUntil || now - lastReconnectAt < 10000L) return
+        // 实例已经在跑就不重连：正常联网时底层网络抖动不该把好端端的隧道拆掉
+        val st = try {
+            queryStatus()
+        } catch (_: Throwable) {
+            null
+        }
+        if (st != null && st.optBoolean("running", false) && st.optString("ipv4").isNotBlank()) {
+            CrashLog.i("网络变化（$reason）但实例正常，跳过重连")
+            return
+        }
         lastReconnectAt = now
         mainHandler.postDelayed({
             if (instance === this && !stopping && !cfg.userStopped && cfg.autoConnect && cfg.isConfigured) {
                 CrashLog.i("网络变化触发自动重连: $reason")
-                restartEasyTier()
+                restartEasyTier(reason)
             }
         }, 2500)
     }
