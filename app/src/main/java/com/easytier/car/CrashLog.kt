@@ -9,6 +9,7 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * 文件日志 + 崩溃捕获。
@@ -98,6 +99,31 @@ object CrashLog {
         } catch (e: Throwable) {
             "读取日志失败: ${e.message}"
         }
+    }
+
+    /**
+     * 读取 EasyTier 原生库（Rust）打印到 logcat 的日志，tag=EasyTier-JNI，含全部等级 V/D/I/W/E。
+     * 用 -v time 输出便于和文件日志对齐；只取本 app 进程可读的日志，失败时返回空串不影响文件日志展示。
+     */
+    fun readNativeLog(maxLines: Int = 800): String {
+        return try {
+            val proc = Runtime.getRuntime().exec(
+                arrayOf("logcat", "-d", "-t", maxLines.toString(), "-v", "time", "-s", "EasyTier-JNI:V")
+            )
+            val text = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            proc.waitFor(2, TimeUnit.SECONDS)
+            proc.destroy()
+            text.trimEnd()
+        } catch (t: Throwable) {
+            ""
+        }
+    }
+
+    /** 文件日志 + EasyTier 原生日志，供展示用 */
+    fun readAll(): String {
+        val app = read()
+        val native = readNativeLog()
+        return if (native.isBlank()) app else app + "\n\n==== EasyTier 原生日志 (logcat) ====\n" + native
     }
 
     fun clear() {

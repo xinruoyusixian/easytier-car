@@ -13,6 +13,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -68,10 +71,51 @@ class MainActivity : Activity() {
         override fun run() {
             val tv = activeLogText
             if (tv != null) {
-                tv.text = CrashLog.read()
+                tv.text = coloredLog()
                 handler.postDelayed(this, 3000)
             }
         }
+    }
+
+    /**
+     * 把「文件日志 + EasyTier 原生日志」按等级染色：
+     * V 灰 / D 青 / I 白 / W 黄 / E 红 / 分节标题 绿。
+     * 文件日志形如 `... [I] msg`，原生日志形如 `... D/EasyTier-JNI(pid): msg`。
+     */
+    private fun coloredLog(): SpannableString {
+        val raw = CrashLog.readAll()
+        val sp = SpannableString(raw)
+        var pos = 0
+        for (line in raw.split('\n')) {
+            val end = pos + line.length
+            val level = when {
+                line.contains("[V]") || line.contains(" V/") -> "V"
+                line.contains("[D]") || line.contains(" D/") -> "D"
+                line.contains("[I]") || line.contains(" I/") -> "I"
+                line.contains("[W]") || line.contains(" W/") -> "W"
+                line.contains("[E]") || line.contains(" E/") -> "E"
+                line.contains("FATAL") || line.contains(" A/") || line.contains(" F/") -> "E"
+                line.startsWith("====") -> "TITLE"
+                else -> ""
+            }
+            if (level.isNotEmpty()) {
+                val color = when (level) {
+                    "V" -> "#8A97A8"
+                    "D" -> "#5BC8EC"
+                    "I" -> "#D8E2EE"
+                    "W" -> "#FFC94D"
+                    "E" -> "#FF6B6B"
+                    "TITLE" -> "#6FD08C"
+                    else -> "#D8E2EE"
+                }
+                sp.setSpan(
+                    ForegroundColorSpan(Color.parseColor(color)),
+                    pos, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            pos = end + 1
+        }
+        return sp
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -716,7 +760,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#1F2733"))
             setPadding(dp(12), dp(12), dp(12), dp(12))
             setTextIsSelectable(true)
-            text = CrashLog.read()
+            text = coloredLog()
         }
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.parseColor("#1F2733"))
@@ -725,10 +769,10 @@ class MainActivity : Activity() {
         var dlg: AlertDialog? = null
         val actions = row(
             btn("刷新") {
-                text.text = CrashLog.read()
+                text.text = coloredLog()
                 scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             },
-            btn("清空") { CrashLog.clear(); text.text = CrashLog.read() },
+            btn("清空") { CrashLog.clear(); text.text = coloredLog() },
             btn("关闭") { dlg?.dismiss() }
         ).apply { setPadding(dp(12), dp(8), dp(12), dp(8)) }
 
