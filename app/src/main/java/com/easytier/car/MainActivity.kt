@@ -59,6 +59,11 @@ class MainActivity : Activity() {
     private lateinit var quickName: EditText
     private lateinit var quickSecret: EditText
     private lateinit var quickCardHint: TextView
+    /** 穿透模式提示区：常驻界面空白区，内部按开关呈现「启用入口 / 完整提示」两种形态 */
+    private var passCard: LinearLayout? = null
+    private var passCardText: TextView? = null
+    private var passCardOff: View? = null
+    private var passCardOn: View? = null
     private val handler = Handler(Looper.getMainLooper())
     private val choices = mutableListOf<NetChoice>()
     private var spinnerReady = false
@@ -241,6 +246,9 @@ class MainActivity : Activity() {
         }
 
         val quickCard = buildQuickCard()
+        // 穿透模式提示卡放进两栏的空白区：车机横屏放左栏底部，竖屏放操作卡之后
+        val passCardView = buildPassThroughCard()
+        passCard = passCardView
 
         val opCard = card("操作").apply {
             addView(row(
@@ -270,6 +278,8 @@ class MainActivity : Activity() {
             left.addView(title, matchWrap())
             left.addView(statusCard, matchWrap())
             left.addView(quickCard, matchWrap().apply { topMargin = dp(10) })
+            // 左栏下方空白区：穿透提示卡
+            left.addView(passCardView, matchWrap().apply { topMargin = dp(10) })
 
             val right = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -297,6 +307,7 @@ class MainActivity : Activity() {
             box.addView(quickCard, matchWrap().apply { bottomMargin = dp(14) })
             box.addView(netCard, matchWrap().apply { bottomMargin = dp(14) })
             box.addView(opCard, matchWrap())
+            box.addView(passCardView, matchWrap().apply { topMargin = dp(14) })
             scroll.addView(box, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             shell.addView(scroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         }
@@ -372,6 +383,59 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(10))
         }, matchWrap())
         return card
+    }
+
+    /**
+     * 穿透模式提示区：复用界面空白区，双态。
+     *  - 标准模式：一行轻量说明 + 「启用穿透模式」入口（让已授权设备也能主动切换来试）
+     *  - 穿透模式：完整说明「现在没有 VPN 权限、靠什么连通、怎么手动配代理」+ 可复制代理地址 + 切回
+     */
+    private fun buildPassThroughCard(): LinearLayout {
+        val box = card("穿透模式（无 VPN 权限的降级方案）").apply {
+            setBackgroundColor(Color.parseColor("#FFF6E5"))
+        }
+
+        // 标准形态：克制，只占一小块
+        val off = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        off.addView(TextView(this).apply {
+            text = "没有 VPN 权限、或不想授权？可切到穿透模式：核心以 no_tun 运行，车机照样进组网，本机 App 手动配 SOCKS5 代理即可访问。"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            setTextColor(Color.parseColor("#7A4B12"))
+        }, matchWrap())
+        off.addView(btn("启用穿透模式（无需 VPN 权限）") {
+            cfg.passThroughMode = true
+            EtService.restart(this@MainActivity)
+            toast("已切到穿透模式：代理 ${cfg.socks5Endpoint}")
+            refresh()
+        }, matchWrap().apply { topMargin = dp(8) })
+        passCardOff = off
+        box.addView(off, matchWrap())
+
+        // 穿透形态：完整提示
+        val on = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val tip = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            setTextColor(Color.parseColor("#7A4B12"))
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        passCardText = tip
+        on.addView(tip, matchWrap())
+        val ep = cfg.socks5Endpoint
+        on.addView(btn("复制代理地址：$ep") { copyText(ep, "socks5") }.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+        }, matchWrap().apply { topMargin = dp(8) })
+        on.addView(row(
+            btn("切回标准 VPN 模式") {
+                cfg.passThroughMode = false
+                EtService.restart(this@MainActivity)
+                toast("已切回标准 VPN 模式，正在重连")
+                refresh()
+            },
+            btn("停止服务") { stopServiceByUser() }
+        ), matchWrap().apply { topMargin = dp(6) })
+        passCardOn = on
+        box.addView(on, matchWrap())
+        return box
     }
 
     private fun btn(label: String, click: () -> Unit): Button = Button(this).apply {
@@ -482,7 +546,10 @@ class MainActivity : Activity() {
             append("组网：").append(net.ifBlank { "—" }).append("\n")
             append("虚拟 IP：").append(ip.ifBlank { "—" }).append("\n")
             append("在线节点：").append(peers)
-                .append("　·　TUN：").append(if (vpn) "已建立" else "未建立").append("\n")
+                .append("　·　").append(
+                    if (cfg.passThroughMode) "模式：穿透（无 TUN）"
+                    else "TUN：" + if (vpn) "已建立" else "未建立"
+                ).append("\n")
             append("累计：↓ ").append(fmtBytes(st.optLong("rx", 0)))
                 .append("  ↑ ").append(fmtBytes(st.optLong("tx", 0))).append("\n")
             append("速度：↓ ").append(fmtSpeed(st.optLong("rx_speed", 0)))
@@ -505,6 +572,21 @@ class MainActivity : Activity() {
         autoBox.isChecked = cfg.autoConnect
         bootBox.isChecked = cfg.bootAutoStart
         dhcpBox.isChecked = cfg.dhcpEnabled
+        // 穿透提示区常驻空白区：标准模式给启用入口，穿透模式展开完整提示
+        val pass = cfg.passThroughMode
+        passCardOff?.visibility = if (pass) View.GONE else View.VISIBLE
+        passCardOn?.visibility = if (pass) View.VISIBLE else View.GONE
+        if (pass) {
+            passCardText?.text = buildString {
+                append("当前没有使用 VPN 权限，核心以 no_tun 模式运行：车机仍连入组网、可被其他节点访问，")
+                append("但本机流量不会自动走虚拟网卡。\n\n")
+                append("要让某个 App 走组网，在它的网络设置里手动填 SOCKS5 代理：\n")
+                append("　").append(cfg.socks5Endpoint).append("\n\n")
+                append("同局域网其他设备可用：socks5://<车机IP>:").append(cfg.socks5Port).append("\n")
+                append("提示：浏览器、下载器等支持 SOCKS5 的 App 才能这样配；系统级全局代理仍需标准 VPN 模式。\n")
+                append("想恢复自动全局组网，点下面「切回标准 VPN 模式」。")
+            }
+        }
         // 快速开始回填：只在用户没有正在编辑时同步，避免打字被打断
         if (quickName.text.isNullOrBlank() && cfg.networkName.isNotBlank()) {
             quickName.setText(cfg.networkName)
@@ -536,6 +618,15 @@ class MainActivity : Activity() {
         if (!cfg.isConfigured) {
             toast("请先填写标准配置")
             showConfigEditor()
+            return
+        }
+        // 穿透模式：核心走 no_tun + SOCKS5，完全不需要 VpnService 权限，
+        // 授权那一套（prepare / 系统弹窗 / su / 引导页）全部跳过，直接起实例。
+        if (cfg.passThroughMode) {
+            CrashLog.i("穿透模式：跳过 VPN 授权，直接启动组网实例")
+            EtService.connect(this)
+            toast("穿透模式：已启动，代理 ${cfg.socks5Endpoint}")
+            refresh()
             return
         }
         // 有 root 就静默授权一次（appops allow 幂等，重复执行无害），
@@ -627,6 +718,7 @@ class MainActivity : Activity() {
         }, matchWrap().apply { topMargin = dp(3) })
         step("第 3 步：回到本页点「我已授权，重试」。")
         step("若系统有该开关，也可到 设置 → 应用 → EasyTier → 特殊权限 → VPN 连接 → 允许。")
+        step("不想折腾授权？可以直接切到「穿透模式」：不需要 VPN 权限，车机照样进组网，本机 App 通过 SOCKS5 代理访问。点下面的按钮立即生效。")
 
         val content = ScrollView(this).apply {
             setBackgroundColor(Color.WHITE)
@@ -634,6 +726,13 @@ class MainActivity : Activity() {
         }
         lateinit var dlg: AlertDialog
         val actions = row(
+            btn("改用穿透模式") {
+                cfg.passThroughMode = true
+                dlg.dismiss()
+                EtService.restart(this)
+                toast("已切到穿透模式：代理 ${cfg.socks5Endpoint}")
+                refresh()
+            },
             btn("我已授权，重试") { dlg.dismiss(); connect() },
             btn("关闭") { dlg.dismiss() }
         )

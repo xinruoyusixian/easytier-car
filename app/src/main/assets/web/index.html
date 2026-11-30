@@ -156,12 +156,21 @@
   </div>
 
   <div class="card full" id="vpnCard">
-    <h2>VPN 授权</h2>
+    <h2>VPN 授权 / 穿透模式</h2>
     <div class="hint" id="vpnAuthState" style="margin-bottom:8px">检测中…</div>
+
+    <div id="ptBlock" style="display:none;margin-bottom:10px;padding:10px;border:1px solid #f0c674;background:#fffaf0;border-radius:8px">
+      <div style="font-weight:600;color:#7a4b12;margin-bottom:6px">当前为穿透模式（no_tun，无 VPN 权限）</div>
+      <div class="hint">车机仍连入组网、可被其他节点访问，但本机流量不会自动走虚拟网卡。要让某个 App 访问组网，在它的网络设置里手动填 SOCKS5 代理：</div>
+      <div class="cmd"><code id="cmdSocks">socks5://127.0.0.1:1080</code><button class="btn" onclick="copyCmd('cmdSocks')">复制</button></div>
+      <div class="hint" style="margin-top:6px">同局域网其他设备可用：<code id="cmdSocksLan">socks5://&lt;车机IP&gt;:1080</code></div>
+      <div class="hint" style="margin-top:6px">想恢复自动全局组网，在 App 里点「切回标准 VPN 模式」。</div>
+    </div>
+
     <div class="hint" style="margin-bottom:8px">车机没有 VPN 授权弹窗时，用手机/电脑连上 adb 执行一次下面的命令即可永久授权：</div>
     <div class="cmd"><code id="cmdConnect">adb connect &lt;车机IP&gt;:5555</code><button class="btn" onclick="copyCmd('cmdConnect')">复制</button></div>
     <div class="cmd"><code id="cmdAllow">adb shell appops set com.easytier.car ACTIVATE_VPN allow</code><button class="btn" onclick="copyCmd('cmdAllow')">复制</button></div>
-    <div class="hint" style="margin-top:8px">已授权则无需执行。App 有 root 时点「连接」会自动授权。</div>
+    <div class="hint" style="margin-top:8px">已授权则无需执行。无法授权时，可在 App 里切到「穿透模式」：不需要 VPN 权限，用 SOCKS5 代理照样进组网。</div>
   </div>
 
   <div class="card">
@@ -338,15 +347,28 @@
       if(d.local_ip)tip+='　·　局域网：http://'+d.local_ip+':9090/';
       if(d.http_ready===false)tip='⚠ '+(d.http_error||'HTTP 服务未监听');
       document.getElementById('accessTip').textContent=tip;
-      // VPN 授权卡片：已授权明确提示；未授权给出带本机IP的可复制命令
+      // VPN 授权 / 穿透模式卡片：穿透模式优先展示代理地址，否则按授权状态给命令
       var authEl=document.getElementById('vpnAuthState');
       var cmdConnect=document.getElementById('cmdConnect');
-      if(d.vpn_authorized===true){
-        authEl.textContent='✓ VPN 已授权，无需操作';
-        authEl.style.color='#2f855a';
+      var ptEl=document.getElementById('ptBlock');
+      if(d.pass_through===true){
+        ptEl.style.display='block';
+        authEl.textContent='穿透模式：不需要 VPN 授权';
+        authEl.style.color='#7a4b12';
+        var ep=d.socks5_endpoint||'socks5://127.0.0.1:1080';
+        document.getElementById('cmdSocks').textContent=ep;
+        var port=d.socks5_port||1080;
+        document.getElementById('cmdSocksLan').textContent=
+          d.local_ip?('socks5://'+d.local_ip+':'+port):('socks5://<车机IP>:'+port);
       }else{
-        authEl.textContent='✗ VPN 未授权，复制下面命令执行一次即可';
-        authEl.style.color='#c53030';
+        ptEl.style.display='none';
+        if(d.vpn_authorized===true){
+          authEl.textContent='✓ VPN 已授权，无需操作';
+          authEl.style.color='#2f855a';
+        }else{
+          authEl.textContent='✗ VPN 未授权，复制下面命令执行一次即可';
+          authEl.style.color='#c53030';
+        }
       }
       if(d.local_ip)cmdConnect.textContent='adb connect '+d.local_ip+':5555';
       var pl=document.getElementById('peerList');

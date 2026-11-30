@@ -626,7 +626,10 @@ class EtService : Service() {
                         auto.filterNot { c -> local.any { it == c } }.forEach { finalCidrs.add(it) }
                     }
                     val cidrs = finalCidrs.toList()
-                    if (ip != null && (ip != lastIpv4 || cidrs != lastCidrs)) {
+                    // 穿透模式（no_tun）：不建 TUN、不调 setTunFd，本机流量靠 SOCKS5 代理。
+                    // 绝不能在这里 startVpn()，否则又会去申请 VPN 权限，把降级模式打回死循环。
+                    val passThrough = cfg.passThroughMode
+                    if (!passThrough && ip != null && (ip != lastIpv4 || cidrs != lastCidrs)) {
                         CrashLog.i("网络变化 ipv4=$ip cidrs=$cidrs，重启 VpnService")
                         lastIpv4 = ip
                         lastCidrs = cidrs
@@ -636,10 +639,12 @@ class EtService : Service() {
                     // 健康判定：只看实例在跑且拿到虚拟 IP。
                     // 关键：实例刚启动时 JNI 状态要几秒才同步出来，急于判不健康会反复重启，
                     // 而且 stopAllInstances 是异步的，没停干净就再启动会报 "already exists"，越重启越糟。
+                    // 穿透模式没有 TUN，不强求拿到虚拟 IP（smoltcp 栈下 DHCP 分配可能不体现在这里），
+                    // 只要实例 running 就视为健康，避免反复重启把组网打断。
                     val runningNow = st.optBoolean("running", false)
                     val now = System.currentTimeMillis()
                     val inGrace = now - instanceStartedAt < 15000L
-                    if (runningNow && ip != null) {
+                    if (runningNow && (ip != null || passThrough)) {
                         unhealthyCount = 0
                     } else if (cfg.autoConnect && cfg.isConfigured && !cfg.userStopped && !inGrace) {
                         unhealthyCount++
@@ -1133,6 +1138,10 @@ class EtService : Service() {
                     false
                 }
                 s.put("vpn_authorized", vpnAuthorized)
+                // 穿透模式：无 VPN 权限时的降级状态，界面/web 用来展示 SOCKS5 代理提示
+                s.put("pass_through", cfg.passThroughMode)
+                s.put("socks5_endpoint", cfg.socks5Endpoint)
+                s.put("socks5_port", cfg.socks5Port)
                 s.put("uptime_ms", if (startedAt > 0) System.currentTimeMillis() - startedAt else 0)
                 // 注意：这里不再调用 JNI collectNetworkInfos 做 DEBUG 输出。
                 // 车机上该调用很慢（每 5 秒刷新一次会把 HTTP 线程拖住），

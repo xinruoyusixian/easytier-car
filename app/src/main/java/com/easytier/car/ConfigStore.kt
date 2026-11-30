@@ -51,7 +51,30 @@ class ConfigStore(ctx: Context) {
         private const val K_ROUTES_ON = "manual_routes_on"
         private const val K_IFACE = "selected_iface"
         private const val K_IFACE_CIDR = "selected_iface_cidr"
+        /** 无 VPN 权限时的降级模式：不建 TUN，只跑组网节点 + 本机 SOCKS5 代理 */
+        private const val K_PASS_THROUGH = "pass_through_mode"
+        private const val K_SOCKS5_PORT = "socks5_port"
+        /** 注入到 TOML 行尾的标记，stripPassThrough 只清带此标记的行，绝不误删用户手写配置 */
+        private const val PT_MARK = "# easytier-car:pass-through"
+        const val DEFAULT_SOCKS5_PORT = 1080
     }
+
+    /**
+     * 「穿透模式」降级开关。开启后：
+     *  - TOML 注入 [flags] no_tun = true + socks5_proxy，核心用 smoltcp 用户态栈，不需要 VpnService
+     *  - EtService 不再建 TUN / 不调 setTunFd，本机流量靠 App 手动配 SOCKS5 代理
+     * 用途：车机拿不到 VPN 授权时仍能进组网（对外穿透 + 本机代理），不至于完全不可用。
+     * 注意：这是持久化偏好，用户可随时切回标准 VPN 模式。
+     */
+    var passThroughMode: Boolean
+        get() = sp.getBoolean(K_PASS_THROUGH, false)
+        set(v) = sp.edit().putBoolean(K_PASS_THROUGH, v).apply()
+
+    /** SOCKS5 代理监听端口，默认 1080 */
+    var socks5Port: Int
+        get() = sp.getInt(K_SOCKS5_PORT, DEFAULT_SOCKS5_PORT).takeIf { it in 1..65535 }
+            ?: DEFAULT_SOCKS5_PORT
+        set(v) = sp.edit().putInt(K_SOCKS5_PORT, v.coerceIn(1, 65535)).apply()
 
     /** 手动指定要加入 VPN 路由的网段（可选）。开启后覆盖自动发现的 proxy_cidrs */
     var manualRoutes: List<String>
@@ -545,9 +568,9 @@ class ConfigStore(ctx: Context) {
         // 未配置时返回空串，调用方必须检查 isConfigured，禁止把空配置交给 JNI
         if (!isConfigured) return ""
         // 手动模式：文件即真理，但为保证 TUN 能挂上，仍强制 主机名=实例名、去掉外来 instance_id
-        if (manualMode && rawToml.isNotBlank()) return sanitizeManual(rawToml)
+        if (manualMode && rawToml.isNotBlank()) return applyPassThrough(sanitizeManual(rawToml))
         // 小白模式：以界面两项为准，其余走内置默认节点
-        if (rawToml.isNotBlank()) return setIdentityInToml(sanitizeManual(rawToml), networkName, networkSecret)
+        if (rawToml.isNotBlank()) return applyPassThrough(setIdentityInToml(sanitizeManual(rawToml), networkName, networkSecret))
 
         val sb = StringBuilder()
         sb.append("dhcp = ").append(if (dhcpEnabled) "true" else "false").append("\n")
@@ -573,8 +596,68 @@ class ConfigStore(ctx: Context) {
             val norm = normalizeCidr(c)
             if (norm != null) sb.append("\n[[proxy_network]]\ncidr = \"").append(esc(norm)).append("\"\n")
         }
-        return sb.toString()
+        return applyPassThrough(sb.toString())
     }
+
+    /**
+     * 穿透模式：往 TOML 注入两个字段（字段名以 easytier-core/src/config/toml.rs 为准）。
+     *  - 顶层 socks5_proxy = "socks5://0.0.0.0:<port>"：开本机 SOCKS5 代理入口
+     *  - [flags] no_tun = true：核心走 smoltcp 用户态栈，不建 OS TUN 设备，无需 VPN 权限
+     *
+     * 关键：[flags] 是 TOML table，必须整段追加/合并，不能散落在其他 table 后面（会被并进别的段）。
+     * 标准模式不注入任何东西，保持原样。
+     */
+    private fun applyPassThrough(toml: String): String {
+        // 先把上一次注入的痕迹清掉（幂等：重复调用不会叠加）
+        val cleaned = stripPassThrough(toml)
+        if (!passThroughMode) return cleaned
+        var s = cleaned.trimEnd()
+        val port = socks5Port
+        // 穿透模式要覆盖用户可能自己写的 socks5_proxy，否则顶层出现两个同名键会解析失败
+        s = s.replace(Regex("""(?m)^\s*socks5_proxy\s*=.*\n?"""), "")
+        // 顶层字段必须放在第一个 [table] 之前，否则会被解析进上一个 table
+        s = "socks5_proxy = \"socks5://0.0.0.0:$port\" $PT_MARK\n" + s
+        // 已有 [flags] 段 → 在该段内部插入 no_tun（不能另起一个 [flags]，TOML 禁止重复 table）；
+        // 没有 → 末尾追加整段。注意 [flags] 之后若还有 [[peer]] 等数组表，插入到段尾即可。
+        val line = "no_tun = true $PT_MARK"
+        s = if (Regex("""(?m)^\s*\[flags\]\s*$""").containsMatchIn(s)) {
+            insertIntoFlags(s, line)
+        } else {
+            s + "\n\n[flags]\n$line\n"
+        }
+        return s
+    }
+
+    /** 往已有 [flags] 段内插入一行，位置在该段最后一个字段之后、下一个 table 之前 */
+    private fun insertIntoFlags(toml: String, line: String): String {
+        val lines = toml.split("\n").toMutableList()
+        val start = lines.indexOfFirst { it.trim() == "[flags]" }
+        if (start < 0) return toml
+        var end = lines.size
+        for (i in start + 1 until lines.size) {
+            if (lines[i].trim().startsWith("[")) { end = i; break }
+        }
+        // 退到最后一个非空行之后
+        var last = end - 1
+        while (last > start && lines[last].isBlank()) last--
+        lines.add(last + 1, line)
+        return lines.joinToString("\n")
+    }
+
+    /**
+     * 只移除带 PT_MARK 标记的注入行，绝不碰用户自己写的同名配置
+     *（否则标准模式会把用户手写的 no_tun / socks5_proxy 误删）。
+     */
+    private fun stripPassThrough(toml: String): String {
+        var s = toml.replace("\r\n", "\n")
+        s = s.replace(Regex("""(?m)^\s*socks5_proxy\s*=.*${Regex.escape(PT_MARK)}.*\n?"""), "")
+        s = s.replace(Regex("""(?m)^\s*no_tun\s*=.*${Regex.escape(PT_MARK)}.*\n?"""), "")
+        return s
+    }
+
+    /** 供界面展示用：当前穿透模式的 SOCKS5 代理地址 */
+    val socks5Endpoint: String
+        get() = "socks5://127.0.0.1:$socks5Port"
 
     /**
      * 手动配置下发前的安全净化（不改用户语义，只修会让核心报错/挂不上的点）：
