@@ -1,4 +1,4 @@
-package com.easytier.car
+package com.easytier.special
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -36,7 +36,7 @@ import java.nio.charset.StandardCharsets
 import kotlin.concurrent.thread
 
 /**
- * 车机版核心服务：
+ * 特别版核心服务：
  *  - 前台保活（无 WebView）
  *  - 内嵌 HTTP 服务，浏览器直接操作
  *  - JNI 启停 EasyTier 实例，自动把 TUN 交给 VpnService
@@ -382,7 +382,7 @@ class EtService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "EasyTier 车机版", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, "EasyTier 特别版", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val pi = PendingIntent.getActivity(
@@ -397,7 +397,7 @@ class EtService : Service() {
         }
         val n = builder
             .setSmallIcon(R.drawable.ic_stat_notify)
-            .setContentTitle("EasyTier 车机版")
+            .setContentTitle("EasyTier 特别版")
             .setContentText("控制页 http://127.0.0.1:$PORT")
             .setContentIntent(pi)
             .setOngoing(true)
@@ -1142,6 +1142,23 @@ class EtService : Service() {
                 s.put("pass_through", cfg.passThroughMode)
                 s.put("socks5_endpoint", cfg.socks5Endpoint)
                 s.put("socks5_port", cfg.socks5Port)
+                // 高级可选项：端口转发 / 发现地址 / 安全模式，便于网页核对 App 里的配置
+                val pf = org.json.JSONArray()
+                cfg.portForwards.forEach { r ->
+                    val ro = org.json.JSONObject()
+                    ro.put("proto", r.proto); ro.put("bind_addr", r.bindAddr); ro.put("dst_addr", r.dstAddr)
+                    pf.put(ro)
+                }
+                s.put("port_forwards", pf)
+                s.put("discovery_urls", org.json.JSONArray(cfg.discoveryUrls))
+                s.put("secure_mode", cfg.secureMode)
+                s.put("magic_dns", cfg.magicDns)
+                s.put("magic_dns_domain", cfg.magicDnsDomain.trim().trimEnd('.').ifBlank { "${cfg.instanceNameValue()}.et.net" })
+                // 静态虚拟 IP（非空时代替 DHCP）与核心可选项，便于网页核对 App 里的配置
+                s.put("static_ipv4", cfg.staticIpv4)
+                val core = org.json.JSONObject()
+                cfg.coreParams.forEach { (k, v) -> core.put(k, v) }
+                s.put("core_params", core)
                 s.put("uptime_ms", if (startedAt > 0) System.currentTimeMillis() - startedAt else 0)
                 // 注意：这里不再调用 JNI collectNetworkInfos 做 DEBUG 输出。
                 // 车机上该调用很慢（每 5 秒刷新一次会把 HTTP 线程拖住），

@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "com.easytier.car"
+    namespace = "com.easytier.special"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.easytier.car"
+        applicationId = "com.easytier.special"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {

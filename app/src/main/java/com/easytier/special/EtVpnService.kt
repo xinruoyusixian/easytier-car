@@ -1,4 +1,4 @@
-package com.easytier.car
+package com.easytier.special
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -98,7 +98,7 @@ class EtVpnService : VpnService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "EasyTier 车机版", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, "EasyTier 特别版", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val pi = PendingIntent.getActivity(
@@ -128,13 +128,20 @@ class EtVpnService : VpnService() {
         val prefix = if (parts.size == 2) parts[1].toInt() else 24
         CrashLog.i("VPN builder: ip=$ip prefix=$prefix mtu=1400")
 
+        val magicDns = try { ConfigStore(this).magicDns } catch (t: Throwable) { false }
         val b = Builder()
             .setSession("EasyTier")
             .setMtu(1400)
             .addAddress(ip, prefix)
-            // 只做 IPv4；车机 ROM 对 allowFamily(AF_INET6) 支持不一，去掉降低兼容风险
-            .addDnsServer("223.5.5.5")
-            .addDnsServer("114.114.114.114")
+        // 魔法 DNS 必须让系统解析器把 *.et.net 的查询送到 100.100.100.101；
+        // 排在公共 DNS 前面（部分 ROM 只用首个），公共 DNS 留作兜底，不影响普通域名解析。
+        if (magicDns) {
+            b.addDnsServer("100.100.100.101")
+            CrashLog.i("VPN 魔法 DNS 已启用，首选 DNS=100.100.100.101")
+        }
+        // 只做 IPv4；车机 ROM 对 allowFamily(AF_INET6) 支持不一，去掉降低兼容风险
+        b.addDnsServer("223.5.5.5")
+        b.addDnsServer("114.114.114.114")
 
         // 只把组网代理网段加入路由，避免劫持车机全部流量
         val safeCidrs = cidrs.filter { it.contains("/") }

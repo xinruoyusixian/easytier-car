@@ -169,8 +169,29 @@
 
     <div class="hint" style="margin-bottom:8px">车机没有 VPN 授权弹窗时，用手机/电脑连上 adb 执行一次下面的命令即可永久授权：</div>
     <div class="cmd"><code id="cmdConnect">adb connect &lt;车机IP&gt;:5555</code><button class="btn" onclick="copyCmd('cmdConnect')">复制</button></div>
-    <div class="cmd"><code id="cmdAllow">adb shell appops set com.easytier.car ACTIVATE_VPN allow</code><button class="btn" onclick="copyCmd('cmdAllow')">复制</button></div>
+    <div class="cmd"><code id="cmdAllow">adb shell appops set com.easytier.special ACTIVATE_VPN allow</code><button class="btn" onclick="copyCmd('cmdAllow')">复制</button></div>
     <div class="hint" style="margin-top:8px">已授权则无需执行。无法授权时，可在 App 里切到「穿透模式」：不需要 VPN 权限，用 SOCKS5 代理照样进组网。</div>
+  </div>
+
+  <div class="card full" id="advCard">
+    <h2>高级功能（可选项）</h2>
+    <div class="hint" id="advEmpty" style="display:none">全部未启用。在 App 里点「高级功能」可配置端口转发、发现地址、安全模式、魔法 DNS。</div>
+    <div id="advPf" style="display:none;margin-bottom:8px">
+      <div style="font-weight:600;margin-bottom:4px">端口转发</div>
+      <div id="advPfList"></div>
+    </div>
+    <div id="advDisc" style="display:none;margin-bottom:8px">
+      <div style="font-weight:600;margin-bottom:4px">发现地址</div>
+      <div id="advDiscList"></div>
+    </div>
+    <div id="advSec" style="display:none">
+      <div style="font-weight:600;color:#c53030">安全模式已开启</div>
+      <div class="hint">端到端加密 + 公钥校验；连不上旧版服务端时先在 App 里关掉。实际下发的配置可在下方「生效配置」核对。</div>
+    </div>
+    <div id="advDns" style="display:none;margin-top:8px">
+      <div style="font-weight:600;color:#2b6cb0">魔法 DNS 已开启</div>
+      <div class="hint">节点名 + <code id="advDnsDomain">.et.net</code> 可访问；DNS 服务器 100.100.100.101（标准 VPN 模式生效）。</div>
+    </div>
   </div>
 
   <div class="card">
@@ -273,7 +294,7 @@
         <button class="btn" onclick="loadLog()">刷新</button>
         <button class="btn warn" onclick="clearLog()">清空</button>
       </div>
-      <div class="hint" style="margin-top:10px">连接闪退后，重新打开本页面查看最后几条日志即可定位。文件也在车机 /sdcard/Android/data/com.easytier.car/files/ 下。</div>
+      <div class="hint" style="margin-top:10px">连接闪退后，重新打开本页面查看最后几条日志即可定位。文件也在车机 /sdcard/Android/data/com.easytier.special/files/ 下。</div>
     </div>
   </div>
 
@@ -324,6 +345,7 @@
     if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' K';
     if(b<1073741824)return (b/1048576).toFixed(1)+' M';return (b/1073741824).toFixed(2)+' G';}
   function fmtSpeed(b){return fmtBytes(b)+'/s';}
+  function escHtml(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 
   function refresh(){
     api('/api/status').then(function(d){
@@ -371,6 +393,21 @@
         }
       }
       if(d.local_ip)cmdConnect.textContent='adb connect '+d.local_ip+':5555';
+      // 高级功能卡片：端口转发 / 发现地址 / 安全模式
+      var pf=d.port_forwards||[], disc=d.discovery_urls||[];
+      var anyAdv=pf.length>0||disc.length>0||d.secure_mode===true||d.magic_dns===true;
+      document.getElementById('advEmpty').style.display=anyAdv?'none':'block';
+      document.getElementById('advPf').style.display=pf.length?'block':'none';
+      document.getElementById('advDisc').style.display=disc.length?'block':'none';
+      document.getElementById('advSec').style.display=d.secure_mode===true?'block':'none';
+      document.getElementById('advDns').style.display=d.magic_dns===true?'block':'none';
+      document.getElementById('advDnsDomain').textContent='.'+(d.magic_dns_domain||'et.net');
+      document.getElementById('advPfList').innerHTML=pf.map(function(r){
+        return '<div class="hint">'+escHtml((r.proto||'tcp')+'://'+(r.bind_addr||'')+' → '+(r.dst_addr||''))+'</div>';
+      }).join('');
+      document.getElementById('advDiscList').innerHTML=disc.map(function(u){
+        return '<div class="hint">'+escHtml(u)+'</div>';
+      }).join('');
       var pl=document.getElementById('peerList');
       if(d.peer_list&&d.peer_list.length){
         pl.innerHTML=d.peer_list.map(function(p){
@@ -464,8 +501,8 @@
   var currentDeviceName='car';
   function defaultToml(){return 'dhcp = true\n'+
     '# instance_id 由 EasyTier 自动生成，请勿手填\n'+
-    'instance_name = "car"\n'+
-    'hostname = "car"\n'+
+    'instance_name = "et"\n'+
+    'hostname = "et"\n'+
     'listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]\n\n'+
     '[network_identity]\n'+
     'network_name = "'+(currentNetworkName||'你的组网名称')+'"\n'+
@@ -484,8 +521,8 @@
       currentNetworkSecret=c.network_secret||'';
       var name=(c.hostname||'car');
       var t=defaultToml()
-        .replace('instance_name = "car"','instance_name = "'+name+'"')
-        .replace('hostname = "car"','hostname = "'+name+'"');
+        .replace('instance_name = "et"','instance_name = "'+name+'"')
+        .replace('hostname = "et"','hostname = "'+name+'"');
       document.getElementById('editorText').value=t;
       toast('已填入模板（身份信息自动生成，不含个人数据）');
     }).catch(function(){
@@ -570,7 +607,7 @@
     fetch(API+'/api/log/raw',{cache:'no-store'})
       .then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text();})
       .then(function(txt){
-        document.getElementById('logPath').textContent='文件：/sdcard/Android/data/com.easytier.car/files/easytier-car.log';
+        document.getElementById('logPath').textContent='文件：/sdcard/Android/data/com.easytier.special/files/easytier-car.log';
         var t=document.getElementById('logText');
         var atBottom=t.scrollTop+t.clientHeight>=t.scrollHeight-40;
         t.value=txt||'（日志为空）';

@@ -1,4 +1,4 @@
-package com.easytier.car
+package com.easytier.special
 
 import android.content.Context
 import android.util.Log
@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
  * 文件日志 + 崩溃捕获。
  *
  * 车机实测出现问题时，把日志文件发出来即可定位：
- *  - 路径：/sdcard/Android/data/com.easytier.car/files/easytier-car.log
+ *  - 路径：/sdcard/Android/data/com.easytier.special/files/easytier-car.log
  *  - 网页控制台也有「下载日志」按钮（/api/log）
  *
  * native 层 panic（Rust）会导致进程直接 abort，Java 的 UncaughtExceptionHandler

@@ -1,4 +1,4 @@
-package com.easytier.car
+package com.easytier.special
 
 import android.content.BroadcastReceiver
 import android.content.Context

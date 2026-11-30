@@ -1,4 +1,4 @@
-# EasyTier 车机版（com.easytier.car）
+# EasyTier 特别版（com.easytier.special）
 
 为 Android 车机（Adayo / Salvator-X-r8a7795，瑞萨 R-Car H3，arm64-v8a，Android 9）做的 EasyTier 组网客户端。
 核心是一层 Kotlin 壳 + 静态链接好的 `libeasytier_android_jni.so`，**不依赖 root、不依赖 WebView、不依赖 AndroidX**。
@@ -16,7 +16,7 @@ App 有两种用起来的方式：
 
 横屏（车机 / 平板）主界面，左侧运行状态 + 快速开始，右侧网卡选择 + 操作区：
 
-![EasyTier 车机版主界面](docs/images/app-main.png)
+![EasyTier 特别版主界面](docs/images/app-main.png)
 
 ## 文档目录
 
@@ -71,4 +71,4 @@ easytier-car/
 
 ## 版本
 
-当前 `versionName = 1.0.0`，`versionCode = 1`，包名 `com.easytier.car`。
+当前 `versionName = 1.0.0`，`versionCode = 1`，包名 `com.easytier.special`。
